@@ -49,6 +49,7 @@ executor = ThreadPoolExecutor(max_workers=40)
 zip_queue_lock = asyncio.Lock()
 refresh_task_lock = asyncio.Lock()
 heavy_task_lock = asyncio.Lock()
+quota_lock = asyncio.Lock()
 
 # متغیرهای مدیریت دریافت دسته‌ای (Batch) صدها تا هزاران فایل زیپ / لینک
 batch_collection_lock = asyncio.Lock()
@@ -373,11 +374,751 @@ def is_admin(user_id):
     return user_id in ADMIN_IDS
 
 
+async def is_user_blocked(user_id: int) -> bool:
+    """بررسی مسدود (بلاک) بودن کاربر توسط مدیریت"""
+    if is_admin(user_id):
+        return False
+    return bool(await redis_client.sismember("blocked_users", str(user_id)))
+
+
+async def set_user_blocked(user_id: int, blocked: bool):
+    """مسدود یا رفع مسدودیت کردن کاربر"""
+    if is_admin(user_id):
+        return
+    if blocked:
+        await redis_client.sadd("blocked_users", str(user_id))
+    else:
+        await redis_client.srem("blocked_users", str(user_id))
+
+
 async def is_user_authorized(user_id: int) -> bool:
-    """بررسی مجوز استفاده از ربات (الزام تایید توسط ادمین)"""
+    """بررسی مجوز استفاده از ربات (الزام تایید توسط ادمین و عدم مسدودیت)"""
     if is_admin(user_id):
         return True
+    if await is_user_blocked(user_id):
+        return False
     return bool(await redis_client.sismember("authorized_users", str(user_id)))
+
+
+async def save_user_profile(tg_user) -> None:
+    """ذخیره مشخصات کاربر در دیتابیس برای نمایش در پنل مدیریت سهمیه"""
+    if not tg_user:
+        return
+    try:
+        uid = tg_user.id
+        await redis_client.hset(
+            f"user_profile:{uid}",
+            mapping={
+                "name": (tg_user.full_name or "بدون نام").strip(),
+                "username": (tg_user.username or "").strip(),
+                "last_seen": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            },
+        )
+    except Exception as e:
+        logging.error(f"Error saving user profile: {e}")
+
+
+async def get_user_profile(user_id: int) -> dict:
+    """دریافت مشخصات ذخیره‌شده کاربر"""
+    try:
+        data = await redis_client.hgetall(f"user_profile:{user_id}")
+        return {
+            "name": data.get("name") or f"کاربر {user_id}",
+            "username": data.get("username") or "",
+            "last_seen": data.get("last_seen") or "-",
+        }
+    except Exception:
+        return {"name": f"کاربر {user_id}", "username": "", "last_seen": "-"}
+
+
+async def get_max_link_creators() -> int:
+    """سقف کل تعداد نفراتی که مجاز به ساخت لینک هستند (0 یعنی نامحدود)"""
+    raw = await redis_client.get("settings:max_link_creators")
+    if raw is None:
+        return 0
+    try:
+        val = int(clean_digits(str(raw)))
+        return val if val >= 0 else 0
+    except Exception:
+        return 0
+
+
+async def set_max_link_creators(limit: int) -> int:
+    val = max(0, int(limit))
+    await redis_client.set("settings:max_link_creators", str(val))
+    return val
+
+
+async def get_default_user_quota() -> int:
+    """سهمیه پیش‌فرض ساخت لینک برای هر کاربر (-1 یعنی نامحدود، 0 یعنی بدون سهمیه)"""
+    raw = await redis_client.get("settings:default_user_link_quota")
+    if raw is None:
+        return -1
+    try:
+        val = int(clean_digits(str(raw)))
+        return val if val >= -1 else -1
+    except Exception:
+        return -1
+
+
+async def set_default_user_quota(limit: int) -> int:
+    val = max(-1, int(limit))
+    await redis_client.set("settings:default_user_link_quota", str(val))
+    return val
+
+
+async def set_user_custom_quota(user_id: int, limit: int) -> int:
+    """تنظیم سهمیه اختصاصی برای یک کاربر (-1 = نامحدود، 0 = غیرمجاز، >0 = سقف دقیق)"""
+    val = max(-1, int(limit))
+    await redis_client.hset(
+        f"user_quota:{user_id}",
+        mapping={
+            "limit": str(val),
+            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        },
+    )
+    return val
+
+
+async def clear_user_custom_quota(user_id: int) -> None:
+    """حذف سهمیه اختصاصی کاربر و بازگشت به سهمیه پیش‌فرض سامانه"""
+    await redis_client.hdel(f"user_quota:{user_id}", "limit")
+
+
+async def reset_user_quota_used(user_id: int) -> None:
+    """صفر کردن شمارنده مصرف‌شده سهمیه کاربر"""
+    await redis_client.hset(
+        f"user_quota:{user_id}",
+        mapping={
+            "used": "0",
+            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        },
+    )
+
+
+def format_quota_label(limit: int) -> str:
+    if limit < 0:
+        return "نامحدود ♾"
+    return f"{limit} لینک"
+
+
+async def get_user_quota_info(user_id: int) -> dict:
+    """دریافت اطلاعات کامل سهمیه، وضعیت مسدودیت، تعداد لینک‌های اختصاصی و ظرفیت کل"""
+    q_data = await redis_client.hgetall(f"user_quota:{user_id}")
+    default_limit = await get_default_user_quota()
+    raw_custom = q_data.get("limit")
+    if raw_custom is not None and str(raw_custom).strip() != "":
+        try:
+            limit_val = int(clean_digits(str(raw_custom)))
+            is_custom = True
+        except Exception:
+            limit_val = default_limit
+            is_custom = False
+    else:
+        limit_val = default_limit
+        is_custom = False
+
+    try:
+        used_val = int(clean_digits(str(q_data.get("used", "0"))))
+        if used_val < 0:
+            used_val = 0
+    except Exception:
+        used_val = 0
+
+    isolated_count = await redis_client.hlen(f"user_db:{user_id}:links")
+    blocked = await is_user_blocked(user_id)
+    authorized = await is_user_authorized(user_id)
+    is_creator = bool(await redis_client.sismember("quota:active_creators", str(user_id)))
+    active_creators_count = await redis_client.scard("quota:active_creators")
+    max_creators = await get_max_link_creators()
+
+    if limit_val < 0:
+        remaining = -1
+    else:
+        remaining = max(0, limit_val - used_val)
+
+    return {
+        "user_id": user_id,
+        "limit": limit_val,
+        "is_custom": is_custom,
+        "default_limit": default_limit,
+        "used": used_val,
+        "remaining": remaining,
+        "isolated_count": isolated_count,
+        "blocked": blocked,
+        "authorized": authorized,
+        "is_creator": is_creator,
+        "active_creators_count": active_creators_count,
+        "max_creators": max_creators,
+    }
+
+
+async def check_user_link_quota(user_id: int) -> tuple:
+    """
+    بررسی کامل مجوز ساخت لینک برای کاربر:
+    ۱. بررسی مسدود نبودن (Block)
+    ۲. بررسی سقف کل تعداد نفرات سازنده لینک (مثلاً حداکثر ۱۰۰ نفر)
+    ۳. بررسی سهمیه شخصی کاربر (تعداد لینک مجاز)
+    خروجی: (allowed: bool, reason_html: str)
+    """
+    if is_admin(user_id):
+        return True, ""
+
+    if await is_user_blocked(user_id):
+        return False, (
+            "🚫 <b>حساب شما مسدود شده است!</b>\n"
+            "شما توسط مدیریت مسدود شده‌اید و اجازه ساخت لینک ندارید."
+        )
+
+    if not await is_user_authorized(user_id):
+        return False, "🔒 حساب کاربری شما هنوز توسط مدیریت تایید نشده است."
+
+    info = await get_user_quota_info(user_id)
+
+    # بررسی سقف کل نفرات مجاز به ساخت لینک
+    if info["max_creators"] > 0 and not info["is_creator"]:
+        if info["active_creators_count"] >= info["max_creators"]:
+            return False, (
+                "⛔️ <b>ظرفیت کل کاربران سازنده لینک تکمیل شده است!</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"👥 تعداد فعلی سازندگان لینک: <code>{info['active_creators_count']}</code> از <code>{info['max_creators']}</code> نفر\n"
+                "در حال حاضر امکان اضافه شدن کاربر جدید برای ساخت لینک وجود ندارد."
+            )
+
+    # بررسی سهمیه تعداد لینک کاربر
+    if info["limit"] == 0:
+        return False, (
+            "⛔️ <b>سهمیه ساخت لینک شما صفر است!</b>\n"
+            "برای دریافت یا افزایش سهمیه ساخت لینک، با مدیریت تماس بگیرید."
+        )
+
+    if info["limit"] > 0 and info["used"] >= info["limit"]:
+        return False, (
+            "⛔️ <b>سهمیه ساخت لینک شما به پایان رسیده است!</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"📊 مصرف‌شده: <code>{info['used']}</code> از <code>{info['limit']}</code> لینک\n"
+            "برای افزایش سقف ساخت لینک، با مدیریت تماس بگیرید."
+        )
+
+    return True, ""
+
+
+async def generate_unique_link_id(user_id: int = 0) -> str:
+    """تولید شناسه لینک کاملاً یکتا در سطح کل دیتابیس و هر کاربر"""
+    for _ in range(25):
+        candidate = uuid.uuid4().hex[:16]
+        already_used = await redis_client.sismember("global_used_link_ids", candidate)
+        if not already_used and not await redis_client.exists(f"acc_link:{candidate}"):
+            await redis_client.sadd("global_used_link_ids", candidate)
+            return candidate
+    fallback = f"{uuid.uuid4().hex[:16]}{int(time.time() * 1000) % 10000:04d}"
+    await redis_client.sadd("global_used_link_ids", fallback)
+    return fallback
+
+
+async def get_user_phone_link(user_id: int, phone: str):
+    """بررسی اینکه آیا این کاربر قبلاً برای این شماره لینک یکتا ساخته است یا خیر"""
+    clean_p = clean_digits(str(phone or ""))
+    if not clean_p:
+        return None
+    existing_url = await redis_client.get(f"user_db:{user_id}:phone_link:{clean_p}")
+    if existing_url:
+        return existing_url
+    if await redis_client.sismember(f"user_db:{user_id}:phones", clean_p):
+        raw_links = await redis_client.hgetall(f"user_db:{user_id}:links")
+        for _, v in raw_links.items():
+            try:
+                rec = json.loads(v)
+                if clean_digits(str(rec.get("phone", ""))) == clean_p and rec.get("link"):
+                    return rec["link"]
+            except Exception:
+                pass
+    return None
+
+
+async def get_user_isolated_links(user_id: int) -> list:
+    """دریافت لینک‌های ذخیره‌شده منحصراً در دیتابیس اختصاصی همین کاربر (کاملاً مجزا از سایر کاربران)"""
+    records = []
+    try:
+        raw_map = await redis_client.hgetall(f"user_db:{user_id}:links")
+        for lid, raw_val in raw_map.items():
+            try:
+                rec = json.loads(raw_val)
+                if not isinstance(rec, dict) or not rec.get("link"):
+                    continue
+                c_at = rec.get("created_at") or ""
+                rec.setdefault("date", c_at[:10] if len(c_at) >= 10 else "نامشخص")
+                rec.setdefault("link_id", lid)
+                rec.setdefault("tg_id", user_id)
+                records.append(rec)
+            except Exception:
+                pass
+    except Exception as e:
+        logging.error(f"Error reading isolated links for user {user_id}: {e}")
+    records.sort(key=lambda x: x.get("created_at") or "", reverse=True)
+    return records
+
+
+async def save_user_isolated_link(
+    user_id: int,
+    phone: str,
+    injection_json: dict,
+    access_token: str = "",
+    refresh_token: str = "",
+    source: str = "otp_login",
+    tg_name: str = "نامشخص",
+    tg_user: str = "",
+) -> tuple:
+    """
+    ذخیره اتمیک، یکتا و کاملاً مجزای لینک کاربر در دیتابیس اختصاصی او (user_db:{user_id}:*)
+    همراه با کنترل همزمان سهمیه، سقف کل نفرات و جلوگیری از لینک تکراری برای کاربر.
+    خروجی: (ok: bool, final_url_or_existing: str, error_code_or_msg: str)
+    """
+    clean_p = clean_digits(str(phone or ""))
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    async with quota_lock:
+        # ۱. بررسی مجوز و سهمیه (اتمیک زیر قفل)
+        allowed, reason = await check_user_link_quota(user_id)
+        if not allowed:
+            return False, "", reason
+
+        # ۲. بررسی یکتا بودن شماره در دیتابیس اختصاصی همین کاربر
+        if clean_p:
+            existing_url = await get_user_phone_link(user_id, clean_p)
+            if existing_url:
+                return False, existing_url, "duplicate_phone"
+
+        # ۳. تولید شناسه کاملاً یکتا
+        link_id = await generate_unique_link_id(user_id)
+        final_url = f"{WEB_DOMAIN}/acc/{link_id}"
+
+        # ۴. ذخیره دیتای تزریق وب (کلید یکتای لینک)
+        await redis_client.set(f"acc_link:{link_id}", json.dumps(injection_json, ensure_ascii=False))
+        if clean_p:
+            await redis_client.set(f"phone_active_link:{clean_p}", final_url)
+
+        # ۵. ذخیره کاملاً مجزا در فضای دیتابیس اختصاصی همین کاربر
+        user_record = {
+            "link_id": link_id,
+            "phone": clean_p or "نامشخص",
+            "link": final_url,
+            "created_at": now_str,
+            "date": now_str[:10],
+            "source": source,
+            "tg_id": user_id,
+            "tg_name": tg_name or "نامشخص",
+            "tg_user": tg_user or "",
+        }
+        await redis_client.hset(f"user_db:{user_id}:links", link_id, json.dumps(user_record, ensure_ascii=False))
+        await redis_client.sadd(f"user_db:{user_id}:link_ids", link_id)
+        if clean_p:
+            await redis_client.sadd(f"user_db:{user_id}:phones", clean_p)
+            await redis_client.set(f"user_db:{user_id}:phone_link:{clean_p}", final_url)
+            await redis_client.hset(
+                f"user_db:{user_id}:account:{clean_p}",
+                mapping={
+                    "access_token": access_token or "",
+                    "refresh_token": refresh_token or "",
+                    "link_id": link_id,
+                    "link": final_url,
+                    "created_at": now_str,
+                },
+            )
+
+        # ۶. افزایش شمارنده سهمیه و ثبت کاربر در لیست سازندگان فعال
+        await redis_client.hincrby(f"user_quota:{user_id}", "used", 1)
+        await redis_client.hset(f"user_quota:{user_id}", "updated_at", now_str)
+        if not is_admin(user_id):
+            await redis_client.sadd("quota:active_creators", str(user_id))
+
+    await register_link_metadata(
+        phone=clean_p or "نامشخص",
+        link=final_url,
+        source=source,
+        tg_id=user_id,
+        tg_name=tg_name or "نامشخص",
+        tg_user=tg_user or "",
+        force_new_timestamp=True,
+    )
+    return True, final_url, ""
+
+
+async def get_all_known_user_ids() -> list:
+    """جمع‌آوری لیست همه کاربران شناخته‌شده برای پنل مدیریت سهمیه"""
+    uid_set = set()
+    try:
+        for s_key in ("authorized_users", "blocked_users", "quota:active_creators"):
+            members = await redis_client.smembers(s_key)
+            for m in members:
+                if str(m).isdigit():
+                    uid_set.add(int(m))
+        for pattern, prefix in (("user_quota:*", "user_quota:"), ("user_profile:*", "user_profile:")):
+            keys = await redis_client.keys(pattern)
+            for k in keys:
+                tail = k.replace(prefix, "").strip()
+                if tail.isdigit():
+                    uid_set.add(int(tail))
+    except Exception as e:
+        logging.error(f"Error gathering known user IDs: {e}")
+    return sorted(uid_set)
+
+
+async def migrate_legacy_links_to_user_dbs(force: bool = False) -> dict:
+    """
+    انتقال خودکار و بدون تکرار (Idempotent) لینک‌های قبلی کاربران از دیتابیس قدیمی
+    (global_link_logs / link_meta:* / acc_link:*) به دیتابیس مجزای هر کاربر (user_db:{user_id}:*)
+    و لحاظ کردن آن‌ها در شمارنده سهمیه و سقف کل نفرات سازنده.
+    """
+    stats = {
+        "already_done": False,
+        "migrated_links": 0,
+        "skipped_existing": 0,
+        "skipped_no_owner": 0,
+        "users_updated": 0,
+    }
+    try:
+        if not force and await redis_client.get("settings:user_db_migration_v1_done") == "1":
+            stats["already_done"] = True
+            return stats
+
+        # ثبت تمامی شناسه‌های لینک فعلی در global_used_link_ids برای تضمین یکتایی کامل لینک‌های آینده
+        try:
+            active_acc_keys = await redis_client.keys("acc_link:*")
+            for ak in active_acc_keys:
+                a_lid = ak.replace("acc_link:", "").strip()
+                if a_lid:
+                    await redis_client.sadd("global_used_link_ids", a_lid)
+        except Exception:
+            pass
+
+        all_legacy_records = await collect_all_links_unified()
+        updated_users = set()
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        async with quota_lock:
+            for rec in all_legacy_records:
+                try:
+                    raw_uid = rec.get("tg_id", 0)
+                    uid = int(raw_uid) if str(raw_uid).isdigit() else 0
+                except Exception:
+                    uid = 0
+
+                if uid <= 0:
+                    stats["skipped_no_owner"] += 1
+                    continue
+
+                lnk = (rec.get("link") or "").strip()
+                if not lnk or "/acc/" not in lnk:
+                    continue
+                lid = lnk.split("/acc/")[-1].strip()
+                if not lid:
+                    continue
+
+                await redis_client.sadd("global_used_link_ids", lid)
+
+                # جلوگیری از ثبت تکراری و شمارش مجدد در اجراهای بعدی
+                if await redis_client.sismember(f"user_db:{uid}:link_ids", lid):
+                    stats["skipped_existing"] += 1
+                    continue
+
+                clean_p = clean_digits(str(rec.get("phone") or ""))
+                c_at = rec.get("created_at") or now_str
+                user_record = {
+                    "link_id": lid,
+                    "phone": clean_p or "نامشخص",
+                    "link": lnk,
+                    "created_at": c_at,
+                    "date": c_at[:10] if len(c_at) >= 10 else "نامشخص",
+                    "source": rec.get("source") or "legacy_migrated",
+                    "tg_id": uid,
+                    "tg_name": rec.get("tg_name") or f"کاربر {uid}",
+                    "tg_user": rec.get("tg_user") or "",
+                }
+
+                await redis_client.hset(f"user_db:{uid}:links", lid, json.dumps(user_record, ensure_ascii=False))
+                await redis_client.sadd(f"user_db:{uid}:link_ids", lid)
+
+                if clean_p:
+                    await redis_client.sadd(f"user_db:{uid}:phones", clean_p)
+                    if not await redis_client.exists(f"user_db:{uid}:phone_link:{clean_p}"):
+                        await redis_client.set(f"user_db:{uid}:phone_link:{clean_p}", lnk)
+                    acc_tok_data = await redis_client.hgetall(f"account:{clean_p}")
+                    await redis_client.hset(
+                        f"user_db:{uid}:account:{clean_p}",
+                        mapping={
+                            "access_token": acc_tok_data.get("access_token", ""),
+                            "refresh_token": acc_tok_data.get("refresh_token", ""),
+                            "link_id": lid,
+                            "link": lnk,
+                            "created_at": c_at,
+                        },
+                    )
+
+                await redis_client.hincrby(f"user_quota:{uid}", "used", 1)
+                await redis_client.hset(f"user_quota:{uid}", "updated_at", now_str)
+
+                if not is_admin(uid):
+                    await redis_client.sadd("quota:active_creators", str(uid))
+
+                if not await redis_client.exists(f"user_profile:{uid}"):
+                    await redis_client.hset(
+                        f"user_profile:{uid}",
+                        mapping={
+                            "name": (rec.get("tg_name") or f"کاربر {uid}").strip(),
+                            "username": (rec.get("tg_user") or "").strip(),
+                            "last_seen": c_at,
+                        },
+                    )
+
+                updated_users.add(uid)
+                stats["migrated_links"] += 1
+
+        stats["users_updated"] = len(updated_users)
+        await redis_client.set("settings:user_db_migration_v1_done", "1")
+        logging.info(
+            f"Legacy link migration finished: migrated={stats['migrated_links']}, "
+            f"users={stats['users_updated']}, skipped_existing={stats['skipped_existing']}, "
+            f"skipped_no_owner={stats['skipped_no_owner']}"
+        )
+    except Exception as e:
+        logging.error(f"Error during legacy links migration: {e}")
+    return stats
+
+
+async def build_quota_panel_view():
+    """ساخت متن و کیبورد داشبورد مدیریت سهمیه، سقف نفرات و مسدودسازی"""
+    max_creators = await get_max_link_creators()
+    active_creators = await redis_client.scard("quota:active_creators")
+    default_quota = await get_default_user_quota()
+    auth_count = await redis_client.scard("authorized_users")
+    blocked_count = await redis_client.scard("blocked_users")
+
+    max_creators_str = f"{active_creators} / {max_creators} نفر" if max_creators > 0 else f"{active_creators} نفر (نامحدود ♾)"
+    default_quota_str = format_quota_label(default_quota)
+
+    text = (
+        "👥 <b>مدیریت سهمیه ساخت لینک، سقف نفرات و مسدودسازی</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"🌍 <b>سقف کل نفرات سازنده لینک:</b> <code>{max_creators_str}</code>\n"
+        f"🔢 <b>سهمیه پیش‌فرض هر کاربر:</b> <code>{default_quota_str}</code>\n"
+        f"✅ <b>کل کاربران تاییدشده:</b> <code>{auth_count}</code> نفر\n"
+        f"🚫 <b>کاربران مسدودشده (بلاک):</b> <code>{blocked_count}</code> نفر\n\n"
+        "🗄 <i>لینک‌های هر کاربر به صورت یکتا و کاملاً مجزا در دیتابیس اختصاصی خودش ذخیره می‌شود.</i>"
+    )
+
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🌍 تنظیم سقف کل نفرات (مثلاً ۱۰۰ نفر)", callback_data="quota_set_max_creators")],
+        [InlineKeyboardButton("🔢 تنظیم سهمیه پیش‌فرض هر کاربر", callback_data="quota_set_default_limit")],
+        [InlineKeyboardButton("🔎 مدیریت سریع کاربر با آیدی عددی", callback_data="quota_manage_user_input")],
+        [
+            InlineKeyboardButton("📋 لیست کاربران و ویرایش", callback_data="quota_users_list_0"),
+            InlineKeyboardButton("🚫 کاربران مسدودشده", callback_data="quota_blocked_list"),
+        ],
+        [InlineKeyboardButton("🔄 همگام‌سازی لینک‌های قبلی کاربران (Migration)", callback_data="quota_migrate_legacy")],
+        [InlineKeyboardButton("📜 تاریخچه لاگ‌های بررسی تخفیف", callback_data="quota_discount_logs")],
+        [InlineKeyboardButton("🔙 بازگشت به داشبورد مدیریت", callback_data="admin_panel")],
+    ])
+    return text, kb
+
+
+async def build_user_quota_card(target_uid: int):
+    """ساخت کارت مدیریتی اختصاصی یک کاربر برای ویرایش سهمیه، بلاک و مشاهده لینک‌های اختصاصی"""
+    prof = await get_user_profile(target_uid)
+    info = await get_user_quota_info(target_uid)
+
+    uname_str = f" (@{html.escape(prof['username'])})" if prof.get("username") else ""
+    if is_admin(target_uid):
+        status_str = "👑 مدیر سامانه (معاف از محدودیت)"
+    elif info["blocked"]:
+        status_str = "🚫 مسدود شده (بلاک)"
+    elif info["authorized"]:
+        status_str = "✅ فعال و مجاز"
+    else:
+        status_str = "⏳ فاقد مجوز تاییدشده"
+
+    if info["is_custom"]:
+        limit_desc = f"{format_quota_label(info['limit'])} (اختصاصی)"
+    else:
+        limit_desc = f"{format_quota_label(info['limit'])} (پیش‌فرض سامانه)"
+
+    rem_desc = "نامحدود ♾" if info["remaining"] < 0 else f"{info['remaining']} لینک"
+    creator_slot = "✅ جزو سازندگان فعال" if info["is_creator"] else "➖ هنوز لینکی نساخته"
+
+    text = (
+        "👤 <b>کارت مدیریت سهمیه و دسترسی کاربر</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"🏷 <b>نام:</b> <b>{html.escape(prof['name'])}</b>{uname_str}\n"
+        f"🆔 <b>آیدی عددی:</b> <code>{target_uid}</code>\n"
+        f"📌 <b>وضعیت حساب:</b> {status_str}\n"
+        f"🎯 <b>سقف سهمیه لینک:</b> <code>{limit_desc}</code>\n"
+        f"📊 <b>مصرف‌شده سهمیه:</b> <code>{info['used']}</code> لینک | <b>باقی‌مانده:</b> <code>{rem_desc}</code>\n"
+        f"🗄 <b>لینک‌های اختصاصی در دیتابیس این کاربر:</b> <code>{info['isolated_count']}</code> لینک یکتا\n"
+        f"🌍 <b>جایگاه در سقف کل نفرات:</b> {creator_slot}\n"
+        f"🕒 <b>آخرین فعالیت:</b> <code>{html.escape(str(prof['last_seen']))}</code>"
+    )
+
+    block_btn = (
+        InlineKeyboardButton("✅ رفع مسدودیت (آنبلاک)", callback_data=f"quota_unblock_{target_uid}")
+        if info["blocked"]
+        else InlineKeyboardButton("🚫 مسدود کردن کاربر (بلاک)", callback_data=f"quota_block_{target_uid}")
+    )
+
+    kb_rows = [
+        [InlineKeyboardButton("✏️ تعیین عدد جدید سهمیه لینک", callback_data=f"quota_edit_limit_{target_uid}")],
+        [
+            InlineKeyboardButton("➕ +5", callback_data=f"quota_adj_{target_uid}_5"),
+            InlineKeyboardButton("➕ +20", callback_data=f"quota_adj_{target_uid}_20"),
+            InlineKeyboardButton("➖ -5", callback_data=f"quota_adj_{target_uid}_-5"),
+        ],
+        [
+            InlineKeyboardButton("♾ نامحدود کردن", callback_data=f"quota_set_unlim_{target_uid}"),
+            InlineKeyboardButton("🔄 سهمیه پیش‌فرض", callback_data=f"quota_set_def_{target_uid}"),
+        ],
+        [
+            InlineKeyboardButton("♻️ ریست مصرف (0)", callback_data=f"quota_reset_used_{target_uid}"),
+            block_btn,
+        ],
+        [InlineKeyboardButton("📂 دریافت لینک‌های اختصاصی این کاربر", callback_data=f"quota_user_links_{target_uid}")],
+        [InlineKeyboardButton("🗑 لغو کامل دسترسی کاربر", callback_data=f"quota_revoke_{target_uid}")],
+        [
+            InlineKeyboardButton("📋 لیست کاربران", callback_data="quota_users_list_0"),
+            InlineKeyboardButton("🔙 پنل سهمیه", callback_data="quota_panel"),
+        ],
+    ]
+    return text, InlineKeyboardMarkup(kb_rows)
+
+
+async def send_discount_check_log_report(
+    bot,
+    chat_id: int,
+    source_title: str,
+    total_checked: int,
+    with_discount: int,
+    without_discount: int,
+    total_vouchers: int,
+    multi_discount: int,
+    refreshed_ok: int,
+    refresh_failed: int,
+    expired_401: int,
+    api_errors: int,
+    no_token_or_uuid: int,
+    status_counter: Counter,
+    amount_counter: Counter,
+    proxies_count: int,
+    elapsed_sec: float,
+    detail_logs: list,
+    http_logs: list,
+    ts: int = None,
+):
+    """
+    ارسال گزارش لاگ جامع و ساختاریافته برای عملیات بررسی تخفیف‌ها:
+    ۱. ارسال پیام گزارش لاگ خلاصه و تحلیلی (HTML) در چت
+    ۲. ارسال فایل متنی کامل لاگ (جزئیات اکانت‌به‌اکانت + لاگ خام HTTP)
+    ۳. ثبت خلاصه گزارش در تاریخچه Redis (logs:discount_checks)
+    """
+    ts = ts or int(time.time())
+    now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+    elapsed_int = max(0, int(elapsed_sec))
+    mins, secs = divmod(elapsed_int, 60)
+    duration_str = f"{mins} دقیقه و {secs} ثانیه" if mins > 0 else f"{secs} ثانیه"
+
+    status_parts = [f"{code}: {cnt}" for code, cnt in status_counter.most_common()]
+    status_summary = " | ".join(status_parts) if status_parts else "ثبت نشده"
+
+    amount_parts = [f"{lbl}: {cnt}" for lbl, cnt in amount_counter.most_common()]
+    amount_summary = " | ".join(amount_parts) if amount_parts else "بدون تخفیف"
+
+    error_preview_lines = [
+        ln.strip()
+        for ln in detail_logs
+        if any(mark in ln for mark in ("❌", "🔒", "⚠️"))
+    ][:10]
+
+    # ۱. ذخیره خلاصه لاگ در Redis
+    try:
+        log_record = {
+            "timestamp": now_str,
+            "source_title": source_title,
+            "total_checked": total_checked,
+            "with_discount": with_discount,
+            "without_discount": without_discount,
+            "total_vouchers": total_vouchers,
+            "multi_discount": multi_discount,
+            "refreshed_ok": refreshed_ok,
+            "refresh_failed": refresh_failed,
+            "expired_401": expired_401,
+            "api_errors": api_errors,
+            "no_token_or_uuid": no_token_or_uuid,
+            "proxies_count": proxies_count,
+            "duration": duration_str,
+            "status_summary": status_summary,
+        }
+        await redis_client.lpush("logs:discount_checks", json.dumps(log_record, ensure_ascii=False))
+        await redis_client.ltrim("logs:discount_checks", 0, 49)
+    except Exception as e:
+        logging.error(f"Error persisting discount check log record: {e}")
+
+    # ۲. ارسال پیام گزارش لاگ در تلگرام
+    chat_log_msg = (
+        f"📋 <b>گزارش لاگ بررسی تخفیف‌ها | {html.escape(source_title)}</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"🕒 <b>زمان اجرا:</b> <code>{now_str}</code> | ⏱ <b>مدت:</b> <code>{duration_str}</code>\n"
+        f"🛡 <b>تعداد پروکسی استفاده‌شده:</b> <code>{proxies_count}</code>\n"
+        f"👥 <b>کل اکانت‌های بررسی‌شده:</b> <code>{total_checked}</code>\n"
+        f"🎁 <b>دارای تخفیف:</b> <code>{with_discount}</code> اکانت (<code>{total_vouchers}</code> کد فعال | چندکدی: <code>{multi_discount}</code>)\n"
+        f"➖ <b>بدون تخفیف (پاسخ 200):</b> <code>{without_discount}</code>\n"
+        f"♻️ <b>رفرش توکن موفق:</b> <code>{refreshed_ok}</code> | ❌ <b>رفرش ناموفق:</b> <code>{refresh_failed}</code>\n"
+        f"🔒 <b>منقضی‌شده (401):</b> <code>{expired_401}</code>\n"
+        f"⚠️ <b>خطای API/شبکه:</b> <code>{api_errors}</code> | <b>فاقد توکن/UUID:</b> <code>{no_token_or_uuid}</code>\n"
+        f"📶 <b>تفکیک کدهای HTTP:</b> <code>{html.escape(status_summary[:300])}</code>"
+    )
+    if error_preview_lines:
+        preview_txt = "\n".join(error_preview_lines)[:900]
+        chat_log_msg += f"\n\n🧾 <b>نمونه خطاهای ثبت‌شده:</b>\n<pre>{html.escape(preview_txt)}</pre>"
+
+    try:
+        await bot.send_message(chat_id=chat_id, text=chat_log_msg[:4050], parse_mode='HTML')
+    except Exception as e:
+        logging.error(f"Error sending discount log summary message: {e}")
+
+    # ۳. ارسال فایل متنی کامل لاگ
+    try:
+        full_log = (
+            f"============================================================\n"
+            f"گزارش لاگ جامع بررسی تخفیف‌ها | {source_title}\n"
+            f"تاریخ و ساعت: {now_str} | مدت اجرا: {duration_str}\n"
+            f"============================================================\n"
+            f"کل اکانت‌های بررسی‌شده : {total_checked}\n"
+            f"اکانت‌های دارای تخفیف  : {with_discount} (مجموع کدها: {total_vouchers} | چندکدی: {multi_discount})\n"
+            f"بدون تخفیف (HTTP 200)  : {without_discount}\n"
+            f"رفرش توکن موفق         : {refreshed_ok}\n"
+            f"رفرش توکن ناموفق       : {refresh_failed}\n"
+            f"توکن کاملاً منقضی (401) : {expired_401}\n"
+            f"خطای API / شبکه        : {api_errors}\n"
+            f"فاقد توکن یا UUID      : {no_token_or_uuid}\n"
+            f"تعداد پروکسی در استخر  : {proxies_count}\n"
+            f"تفکیک کدهای HTTP       : {status_summary}\n"
+            f"تفکیک مبالغ تخفیف      : {amount_summary}\n"
+            f"============================================================\n\n"
+            f"=== ریز لاگ اکانت به اکانت ===\n"
+            + "".join(detail_logs)
+            + "\n\n=== لاگ کامل درخواست‌های HTTP سرور ===\n"
+            + "".join(http_logs)
+        )
+        log_out = io.BytesIO(full_log.encode('utf-8'))
+        await bot.send_document(
+            chat_id=chat_id,
+            document=log_out,
+            filename=f"Discount_Check_Log_Report_{ts}.txt",
+            caption=(
+                f"📄 <b>فایل گزارش لاگ بررسی تخفیف‌ها</b> ({html.escape(source_title)})\n"
+                f"👥 کل: <code>{total_checked}</code> | 🎁 تخفیف‌دار: <code>{with_discount}</code> | ⚠️ خطا/منقضی: <code>{expired_401 + api_errors}</code>"
+            ),
+            parse_mode='HTML',
+        )
+    except Exception as e:
+        logging.error(f"Error sending discount log file: {e}")
 
 
 # ==========================================
@@ -2441,11 +3182,19 @@ async def process_discounts_and_send_report(bot, chat_id, acc_keys):
         parse_mode='HTML'
     )
 
+    check_start_time = time.time()
     detail_logs = []
     discount_results = []
     amount_counter = Counter()
+    status_counter = Counter()
     total_vouchers_found = 0
     multi_discount_accounts = 0
+    without_discount_cnt = 0
+    refreshed_ok_cnt = 0
+    refresh_failed_cnt = 0
+    expired_401_cnt = 0
+    api_errors_cnt = 0
+    no_token_or_uuid_cnt = 0
     done = 0
     last_edit_time = 0
     lock = asyncio.Lock()
@@ -2457,15 +3206,18 @@ async def process_discounts_and_send_report(bot, chat_id, acc_keys):
 
         status, res = api.check_discount_api(acc_token, uid, proxy_dict=p_dict, fast_mode=True)
         new_acc, new_ref = None, None
+        ref_outcome = None
 
         if status == 401 and ref_token:
             log_line += "  ♻️ توکن منقضی — در حال رفرش با چرخش پروکسی...\n"
             st, new_acc, new_ref, _, _ = api.refresh_token_sequential_proxy(ref_token, start_proxy_idx=idx)
             if st == "success" and new_acc:
+                ref_outcome = "ok"
                 new_uid = get_user_id_from_token(new_acc) or uid
                 status, res = api.check_discount_api(new_acc, new_uid, proxy_dict=p_dict, fast_mode=True)
-                log_line += "  ✅ رفرش موفق — بررسی مجدد انجام شد.\n"
+                log_line += f"  ✅ رفرش موفق — بررسی مجدد انجام شد (HTTP {status}).\n"
             else:
+                ref_outcome = "fail"
                 log_line += "  ❌ رفرش ناموفق.\n"
 
         valid_vouchers = []
@@ -2477,14 +3229,16 @@ async def process_discounts_and_send_report(bot, chat_id, acc_keys):
             else:
                 log_line += "  ➖ بدون کد تخفیف فعال (پاسخ 200)\n"
         elif status == 401:
-            log_line += "  🔒 توکن کاملاً منقضی شده.\n"
+            log_line += "  🔒 توکن کاملاً منقضی شده (401).\n"
         else:
-            log_line += f"  ❌ خطا — کد پاسخ: {status}\n"
+            err_preview = str(res)[:160].replace("\n", " ")
+            log_line += f"  ❌ خطا — کد پاسخ: {status} | پاسخ: {err_preview}\n"
 
-        return status, valid_vouchers, new_acc, new_ref, log_line
+        return status, valid_vouchers, new_acc, new_ref, ref_outcome, log_line
 
     async def _worker(idx, key):
         nonlocal done, last_edit_time, total_vouchers_found, multi_discount_accounts
+        nonlocal without_discount_cnt, refreshed_ok_cnt, refresh_failed_cnt, expired_401_cnt, api_errors_cnt, no_token_or_uuid_cnt
         phone = clean_digits(key.replace("account:", ""))
         async with sem:
             try:
@@ -2494,6 +3248,8 @@ async def process_discounts_and_send_report(bot, chat_id, acc_keys):
 
                 if not access_token and not refresh_token:
                     async with lock:
+                        no_token_or_uuid_cnt += 1
+                        status_counter["NO_TOKEN"] += 1
                         detail_logs.append(f"[{time.strftime('%H:%M:%S')}] ⚠️ {phone} — توکن موجود نیست، رد شد.\n")
                         done += 1
                     return
@@ -2510,16 +3266,36 @@ async def process_discounts_and_send_report(bot, chat_id, acc_keys):
                         refresh_token = r_ref or refresh_token
                         await redis_client.hset(f"account:{phone}", mapping={"access_token": access_token, "refresh_token": refresh_token or ""})
                         user_uuid = get_user_id_from_token(access_token)
+                        async with lock:
+                            refreshed_ok_cnt += 1
+                    else:
+                        async with lock:
+                            refresh_failed_cnt += 1
 
                 if not user_uuid:
                     async with lock:
+                        no_token_or_uuid_cnt += 1
+                        status_counter["NO_UUID"] += 1
                         detail_logs.append(f"[{time.strftime('%H:%M:%S')}] ⚠️ {phone} — UUID قابل استخراج نیست، رد شد.\n")
                         done += 1
                     return
 
-                status, valid_vouchers, new_acc, new_ref, log_line = await loop.run_in_executor(
+                status, valid_vouchers, new_acc, new_ref, ref_outcome, log_line = await loop.run_in_executor(
                     executor, _check_sync, access_token, refresh_token, user_uuid, proxy_dict, phone, idx
                 )
+
+                async with lock:
+                    status_counter[str(status)] += 1
+                    if ref_outcome == "ok":
+                        refreshed_ok_cnt += 1
+                    elif ref_outcome == "fail":
+                        refresh_failed_cnt += 1
+                    if status == 200 and not valid_vouchers:
+                        without_discount_cnt += 1
+                    elif status == 401:
+                        expired_401_cnt += 1
+                    elif status != 200:
+                        api_errors_cnt += 1
 
                 old_acc = access_token
                 old_ref = refresh_token
@@ -2658,23 +3434,28 @@ async def process_discounts_and_send_report(bot, chat_id, acc_keys):
     except Exception as e:
         logging.error(f"Error sending discount report: {e}")
 
-    try:
-        full_log = f"=== لاگ بررسی تخفیف دیتابیس | {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n"
-        full_log += f"کل اکانت‌ها: {total} | دارای تخفیف: {len(discount_results)} | کل کدها: {total_vouchers_found}\n"
-        full_log += "=" * 50 + "\n\n"
-        full_log += "".join(detail_logs)
-        full_log += "\n\n=== لاگ درخواست‌های HTTP ===\n"
-        full_log += "".join(api.request_logs)
-
-        log_out = io.BytesIO(full_log.encode('utf-8'))
-        await bot.send_document(
-            chat_id=chat_id,
-            document=log_out,
-            filename=f"Discount_Full_Log_{ts}.txt",
-            caption=f"📄 لاگ کامل سرور و پاسخ‌ها ({total} اکانت)"
-        )
-    except Exception as e:
-        logging.error(f"Error sending log file: {e}")
+    await send_discount_check_log_report(
+        bot=bot,
+        chat_id=chat_id,
+        source_title="چکر تخفیف دیتابیس",
+        total_checked=total,
+        with_discount=len(discount_results),
+        without_discount=without_discount_cnt,
+        total_vouchers=total_vouchers_found,
+        multi_discount=multi_discount_accounts,
+        refreshed_ok=refreshed_ok_cnt,
+        refresh_failed=refresh_failed_cnt,
+        expired_401=expired_401_cnt,
+        api_errors=api_errors_cnt,
+        no_token_or_uuid=no_token_or_uuid_cnt,
+        status_counter=status_counter,
+        amount_counter=amount_counter,
+        proxies_count=len(proxies_list),
+        elapsed_sec=time.time() - check_start_time,
+        detail_logs=detail_logs,
+        http_logs=api.request_logs,
+        ts=ts,
+    )
 
 
 # ==========================================
@@ -4640,9 +5421,19 @@ async def process_user_submitted_targets_batch(bot, chat_id: int, mode: str, bat
         start_time = time.time()
 
         # متغیرهای خروجی مشترک و اختصاصی هر حالت
+        batch_start_ts = start_time
         detail_logs = []
         amount_counter = Counter()
         discount_results = []
+        disc_status_counter = Counter()
+        disc_log_stats = {
+            "without_discount": 0,
+            "refreshed_ok": 0,
+            "refresh_failed": 0,
+            "expired_401": 0,
+            "api_errors": 0,
+            "no_token_or_uuid": 0,
+        }
         total_vouchers_found = 0
         multi_discount_accounts = 0
 
@@ -4863,74 +5654,101 @@ async def process_user_submitted_targets_batch(bot, chat_id: int, mode: str, bat
                     # --- حالت ۱: بررسی تمامی کدهای تخفیف زیپ/لینک ---
                     if mode == 'user_discount_check':
                         uid = get_user_id_from_token(acc_tok)
-                        status, res = await loop.run_in_executor(
-                            executor, api.check_discount_api, acc_tok, uid, proxy_dict, True
-                        )
-                        if status == 401 and ref_tok:
-                            st, n_acc, n_ref, _, _ = await loop.run_in_executor(
-                                executor, api.refresh_token_sequential_proxy, ref_tok, idx
-                            )
-                            if st == "success" and n_acc:
-                                acc_tok = n_acc
-                                ref_tok = n_ref or ref_tok
-                                data = update_tokens_in_data(data, old_acc, acc_tok, old_ref, ref_tok)
-                                uid = get_user_id_from_token(acc_tok) or uid
-                                status, res = await loop.run_in_executor(
-                                    executor, api.check_discount_api, acc_tok, uid, proxy_dict, True
-                                )
-
-                        valid_vouchers = extract_all_valid_discounts(res) if (status == 200 and isinstance(res, dict)) else []
-
-                        if acc_tok != old_acc and phone:
-                            await redis_client.hset(f"account:{phone}", mapping={"access_token": acc_tok, "refresh_token": ref_tok or ""})
-                            if local_lid:
-                                await redis_client.set(f"acc_link:{local_lid}", json.dumps(data, ensure_ascii=False))
-
-                        if valid_vouchers:
-                            link_out = orig_url or phone_to_latest_link.get(phone) or await redis_client.get(f"phone_active_link:{phone}")
-                            if not link_out:
-                                lid = str(uuid.uuid4())[:12]
-                                await redis_client.set(f"acc_link:{lid}", json.dumps(data, ensure_ascii=False))
-                                link_out = f"{WEB_DOMAIN}/acc/{lid}"
-                                if phone:
-                                    await redis_client.set(f"phone_active_link:{phone}", link_out)
-
-                            max_amt_k = max((v['amount_k'] for v in valid_vouchers), default=0)
-                            all_amts_k = [v['amount_k'] for v in valid_vouchers if v['amount_k'] > 0]
-
+                        p_ip = mask_proxy(proxy_dict)
+                        ref_note = ""
+                        if not uid:
                             async with lock:
-                                total_vouchers_found += len(valid_vouchers)
-                                if len(valid_vouchers) >= 2:
-                                    multi_discount_accounts += 1
-                                for v in valid_vouchers:
-                                    amount_counter[v['label']] += 1
-
-                                discount_results.append({
-                                    "phone": phone,
-                                    "source": source_label,
-                                    "zip_name": zip_name,
-                                    "count": len(valid_vouchers),
-                                    "max_amount": max_amt_k,
-                                    "all_amounts": all_amts_k,
-                                    "vouchers": valid_vouchers,
-                                    "link": link_out
-                                })
-
-                                if t_type == "json":
-                                    os.makedirs(discounted_json_dir, exist_ok=True)
-                                    has_discounted_json = True
-                                    safe_fn = os.path.basename(source_label)
-                                    if not safe_fn.lower().endswith('.json'):
-                                        safe_fn += '.json'
-                                    out_fp = os.path.join(discounted_json_dir, f"{idx+1}_{safe_fn}")
-                                    with open(out_fp, 'w', encoding='utf-8') as fw:
-                                        json.dump(data, fw, ensure_ascii=False)
-
-                                summary_v = " + ".join([f"{v['label']}({v['code']})" for v in valid_vouchers])
-                                detail_logs.append(f"[{time.strftime('%H:%M:%S')}] 🎁 {phone} | {len(valid_vouchers)} کد: {summary_v} | {link_out}\n")
+                                disc_log_stats["no_token_or_uuid"] += 1
+                                disc_status_counter["NO_UUID"] += 1
+                                detail_logs.append(f"[{time.strftime('%H:%M:%S')}] ⚠️ {phone} ({source_label}) | UUID قابل استخراج نیست | پروکسی: {p_ip}\n")
                         else:
+                            status, res = await loop.run_in_executor(
+                                executor, api.check_discount_api, acc_tok, uid, proxy_dict, True
+                            )
+                            if status == 401 and ref_tok:
+                                st, n_acc, n_ref, _, _ = await loop.run_in_executor(
+                                    executor, api.refresh_token_sequential_proxy, ref_tok, idx
+                                )
+                                if st == "success" and n_acc:
+                                    acc_tok = n_acc
+                                    ref_tok = n_ref or ref_tok
+                                    data = update_tokens_in_data(data, old_acc, acc_tok, old_ref, ref_tok)
+                                    uid = get_user_id_from_token(acc_tok) or uid
+                                    status, res = await loop.run_in_executor(
+                                        executor, api.check_discount_api, acc_tok, uid, proxy_dict, True
+                                    )
+                                    ref_note = " | ♻️ رفرش موفق"
+                                    async with lock:
+                                        disc_log_stats["refreshed_ok"] += 1
+                                else:
+                                    ref_note = " | ❌ رفرش ناموفق"
+                                    async with lock:
+                                        disc_log_stats["refresh_failed"] += 1
+
+                            valid_vouchers = extract_all_valid_discounts(res) if (status == 200 and isinstance(res, dict)) else []
+
+                            if acc_tok != old_acc and phone:
+                                await redis_client.hset(f"account:{phone}", mapping={"access_token": acc_tok, "refresh_token": ref_tok or ""})
+                                if local_lid:
+                                    await redis_client.set(f"acc_link:{local_lid}", json.dumps(data, ensure_ascii=False))
+
                             async with lock:
-                                detail_logs.append(f"[{time.strftime('%H:%M:%S')}] ➖ {phone} | بدون تخفیف (کد وضعیت: {status})\n")
+                                disc_status_counter[str(status)] += 1
+
+                            if valid_vouchers:
+                                link_out = orig_url or phone_to_latest_link.get(phone) or await redis_client.get(f"phone_active_link:{phone}")
+                                if not link_out:
+                                    lid = await generate_unique_link_id(0)
+                                    await redis_client.set(f"acc_link:{lid}", json.dumps(data, ensure_ascii=False))
+                                    link_out = f"{WEB_DOMAIN}/acc/{lid}"
+                                    if phone:
+                                        await redis_client.set(f"phone_active_link:{phone}", link_out)
+
+                                max_amt_k = max((v['amount_k'] for v in valid_vouchers), default=0)
+                                all_amts_k = [v['amount_k'] for v in valid_vouchers if v['amount_k'] > 0]
+
+                                async with lock:
+                                    total_vouchers_found += len(valid_vouchers)
+                                    if len(valid_vouchers) >= 2:
+                                        multi_discount_accounts += 1
+                                    for v in valid_vouchers:
+                                        amount_counter[v['label']] += 1
+
+                                    discount_results.append({
+                                        "phone": phone,
+                                        "source": source_label,
+                                        "zip_name": zip_name,
+                                        "count": len(valid_vouchers),
+                                        "max_amount": max_amt_k,
+                                        "all_amounts": all_amts_k,
+                                        "vouchers": valid_vouchers,
+                                        "link": link_out
+                                    })
+
+                                    if t_type == "json":
+                                        os.makedirs(discounted_json_dir, exist_ok=True)
+                                        has_discounted_json = True
+                                        safe_fn = os.path.basename(source_label)
+                                        if not safe_fn.lower().endswith('.json'):
+                                            safe_fn += '.json'
+                                        out_fp = os.path.join(discounted_json_dir, f"{idx+1}_{safe_fn}")
+                                        with open(out_fp, 'w', encoding='utf-8') as fw:
+                                            json.dump(data, fw, ensure_ascii=False)
+
+                                    summary_v = " + ".join([f"{v['label']}({v['code']})" for v in valid_vouchers])
+                                    detail_logs.append(f"[{time.strftime('%H:%M:%S')}] 🎁 {phone} | HTTP {status} | پروکسی: {p_ip}{ref_note} | {len(valid_vouchers)} کد: {summary_v} | {link_out}\n")
+                            else:
+                                async with lock:
+                                    if status == 200:
+                                        disc_log_stats["without_discount"] += 1
+                                        detail_logs.append(f"[{time.strftime('%H:%M:%S')}] ➖ {phone} | HTTP 200 | پروکسی: {p_ip}{ref_note} | بدون تخفیف\n")
+                                    elif status == 401:
+                                        disc_log_stats["expired_401"] += 1
+                                        detail_logs.append(f"[{time.strftime('%H:%M:%S')}] 🔒 {phone} | HTTP 401 | پروکسی: {p_ip}{ref_note} | توکن منقضی\n")
+                                    else:
+                                        disc_log_stats["api_errors"] += 1
+                                        err_snip = str(res)[:140].replace("\n", " ")
+                                        detail_logs.append(f"[{time.strftime('%H:%M:%S')}] ❌ {phone} | HTTP {status} | پروکسی: {p_ip}{ref_note} | خطا: {err_snip}\n")
 
                     # --- حالت ۲: ساخت آدرس برای لینک/زیپ ارسالی کاربر (بر اساس Main 9) ---
                     elif mode == 'user_create_address':
@@ -5516,17 +6334,41 @@ async def process_user_submitted_targets_batch(bot, chat_id: int, mode: str, bat
                 parse_mode='HTML'
             )
 
-        try:
-            full_log = f"=== لاگ عملیات {title} | {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n"
-            full_log += "".join(detail_logs) + "\n\n=== HTTP Logs ===\n" + "".join(api.request_logs)
-            await bot.send_document(
+        if mode == 'user_discount_check':
+            await send_discount_check_log_report(
+                bot=bot,
                 chat_id=chat_id,
-                document=io.BytesIO(full_log.encode('utf-8')),
-                filename=f"Batch_Operation_Log_{ts}.txt",
-                caption="📄 لاگ کامل سرور و جزئیات پاسخ‌ها"
+                source_title="چکر تخفیف فایل/لینک ارسالی",
+                total_checked=total_targets,
+                with_discount=len(discount_results),
+                without_discount=disc_log_stats["without_discount"],
+                total_vouchers=total_vouchers_found,
+                multi_discount=multi_discount_accounts,
+                refreshed_ok=disc_log_stats["refreshed_ok"],
+                refresh_failed=disc_log_stats["refresh_failed"],
+                expired_401=disc_log_stats["expired_401"],
+                api_errors=disc_log_stats["api_errors"],
+                no_token_or_uuid=disc_log_stats["no_token_or_uuid"],
+                status_counter=disc_status_counter,
+                amount_counter=amount_counter,
+                proxies_count=len(proxies_list),
+                elapsed_sec=time.time() - batch_start_ts,
+                detail_logs=detail_logs,
+                http_logs=api.request_logs,
+                ts=ts,
             )
-        except Exception:
-            pass
+        else:
+            try:
+                full_log = f"=== لاگ عملیات {title} | {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n"
+                full_log += "".join(detail_logs) + "\n\n=== HTTP Logs ===\n" + "".join(api.request_logs)
+                await bot.send_document(
+                    chat_id=chat_id,
+                    document=io.BytesIO(full_log.encode('utf-8')),
+                    filename=f"Batch_Operation_Log_{ts}.txt",
+                    caption="📄 لاگ کامل سرور و جزئیات پاسخ‌ها"
+                )
+            except Exception as e:
+                logging.error(f"Error sending batch operation log: {e}")
 
         shutil.rmtree(temp_out_dir, ignore_errors=True)
         await bot.send_message(chat_id=chat_id, text="🎛 بازگشت به داشبورد مدیریت:", reply_markup=get_admin_keyboard())
@@ -5629,9 +6471,9 @@ async def start_web_server():
 # رابط کاربری، صفحه اول، داشبورد منظم ادمین، اتوماسیون پس از خرید و مرکز پیشرفته خروجی لینک‌ها
 # ==========================================
 def get_main_keyboard(is_admin_user, active_tag_name=None):
-    # صفحه اول: فقط دکمه ورود به حساب کاربری
     keyboard = [
-        [InlineKeyboardButton("🔐 ورود به حساب کاربری", callback_data="user_login")]
+        [InlineKeyboardButton("🔐 ورود به حساب کاربری و ساخت لینک", callback_data="user_login")],
+        [InlineKeyboardButton("📂 لینک‌های اختصاصی من", callback_data="my_isolated_links")],
     ]
     if is_admin_user:
         keyboard.append([InlineKeyboardButton("🎛 داشبورد مدیریت و اتوماسیون", callback_data="admin_panel")])
@@ -5641,6 +6483,10 @@ def get_main_keyboard(is_admin_user, active_tag_name=None):
 def get_admin_keyboard(active_tag_name=None):
     tag_label = f"🏷 برچسب: {active_tag_name}" if active_tag_name else "🏷 تنظیم برچسب نشست"
     keyboard = [
+        # ۰. مدیریت سهمیه ساخت لینک، سقف کل نفرات و مسدودسازی
+        [
+            InlineKeyboardButton("👥 مدیریت سهمیه، سقف نفرات و مسدودسازی (بلاک)", callback_data="quota_panel")
+        ],
         # ۱. اجرای فوری دستی + تنظیمات اتوماسیون پس از خرید (ابطال لینک قبلی + تعریف سبد مجدد + لینک جدید)
         [
             InlineKeyboardButton("⚡ بررسی فوری خرید و ساخت لینک جدید", callback_data="post_order_run_now"),
@@ -5904,6 +6750,23 @@ async def show_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     user_id = user.id
     context.user_data['admin_state'] = None
     context.user_data['batch_collect_mode'] = None
+    await save_user_profile(user)
+
+    if await is_user_blocked(user_id):
+        blocked_text = (
+            "🚫 <b>حساب کاربری شما مسدود شده است</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"🆔 شناسه کاربری شما: <code>{user_id}</code>\n"
+            "دسترسی شما به این ربات توسط مدیریت مسدود شده است."
+        )
+        if update.message:
+            await update.message.reply_text(blocked_text, parse_mode='HTML')
+        elif update.callback_query:
+            try:
+                await update.callback_query.edit_message_text(blocked_text, parse_mode='HTML')
+            except Exception:
+                pass
+        return ConversationHandler.END
 
     if not await is_user_authorized(user_id):
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("📩 ثبت درخواست فعال‌سازی حساب", callback_data="request_bot_access")]])
@@ -5926,10 +6789,21 @@ async def show_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     admin_status = is_admin(user_id)
     active_tag = context.user_data.get('active_tag_name')
     tag_line = f"\n🏷 <b>برچسب فعال نشست:</b> <code>{html.escape(active_tag)}</code>" if active_tag else ""
+    q_info = await get_user_quota_info(user_id)
+    if admin_status:
+        quota_line = f"\n👑 <b>وضعیت سهمیه:</b> <code>نامحدود (مدیر)</code> | 🗄 <b>لینک‌های شما:</b> <code>{q_info['isolated_count']}</code>"
+    else:
+        lim_lbl = format_quota_label(q_info["limit"])
+        rem_lbl = "نامحدود ♾" if q_info["remaining"] < 0 else f"{q_info['remaining']} لینک"
+        quota_line = (
+            f"\n📊 <b>سهمیه ساخت لینک شما:</b> <code>{q_info['used']}</code> از <code>{lim_lbl}</code> "
+            f"(باقی‌مانده: <code>{rem_lbl}</code>)"
+        )
     text = (
         "💎 <b>سامانه هوشمند اتصال و مدیریت حساب</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
-        "✨ برای ورود به حساب کاربری و دریافت لینک اختصاصی، روی دکمه زیر کلیک کنید:"
+        "✨ برای ورود به حساب کاربری و دریافت لینک اختصاصی یکتا، روی دکمه زیر کلیک کنید:"
+        f"{quota_line}"
         f"{tag_line}"
     )
 
@@ -6068,9 +6942,13 @@ async def core_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = query.from_user
     user_id = user.id
     data = query.data
+    await save_user_profile(user)
 
     # ۱. پردازش درخواست دسترسی کاربر
     if data == "request_bot_access":
+        if await is_user_blocked(user_id):
+            await query.answer("🚫 حساب شما توسط مدیریت مسدود شده است.", show_alert=True)
+            return
         if await is_user_authorized(user_id):
             await query.answer("شما از قبل دسترسی دارید ✅", show_alert=True)
             await show_main_menu(update, context)
@@ -6123,8 +7001,16 @@ async def core_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if data.startswith("auth_approve_"):
             await redis_client.sadd("authorized_users", str(target_uid))
+            await redis_client.srem("blocked_users", str(target_uid))
             await query.answer("دسترسی کاربر تایید شد ✅")
-            await query.edit_message_text(safe_orig_text + "\n\n✅ <b>توسط ادمین تایید شد.</b>", parse_mode='HTML')
+            approve_kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("⚙️ تنظیم سهمیه و مدیریت این کاربر", callback_data=f"quota_user_{target_uid}")]
+            ])
+            await query.edit_message_text(
+                safe_orig_text + "\n\n✅ <b>توسط ادمین تایید شد.</b>",
+                reply_markup=approve_kb,
+                parse_mode='HTML',
+            )
             try:
                 await context.bot.send_message(
                     chat_id=target_uid,
@@ -6155,6 +7041,55 @@ async def core_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data['admin_state'] = None
         context.user_data['batch_collect_mode'] = None
         await show_main_menu(update, context)
+        return
+
+    if data == "my_isolated_links":
+        await query.answer()
+        user_links = await get_user_isolated_links(user_id)
+        q_info = await get_user_quota_info(user_id)
+        if not user_links:
+            await query.edit_message_text(
+                "📂 <b>لینک‌های اختصاصی شما</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "شما هنوز هیچ لینکی در دیتابیس اختصاصی خود ثبت نکرده‌اید.",
+                reply_markup=get_main_keyboard(is_admin(user_id), context.user_data.get('active_tag_name')),
+                parse_mode='HTML',
+            )
+            return
+
+        lim_lbl = "نامحدود ♾" if is_admin(user_id) else format_quota_label(q_info["limit"])
+        lines = [
+            f"📂 لیست لینک‌های اختصاصی کاربر {user_id} (تعداد: {len(user_links)} لینک یکتا)",
+            f"سهمیه مصرف‌شده: {q_info['used']} / {lim_lbl}",
+            "=" * 55,
+            "",
+        ]
+        for idx_l, rec in enumerate(user_links, 1):
+            lines.append(f"{idx_l}. 📱 شماره: {rec.get('phone', 'نامشخص')} | 🕒 {rec.get('created_at', '-')}")
+            lines.append(f"🔗 {rec.get('link', '')}")
+            lines.append("-" * 40)
+
+        pure_links = "\n".join([r["link"] for r in user_links if r.get("link")])
+        ts_now = int(time.time())
+        await context.bot.send_document(
+            chat_id=user_id,
+            document=io.BytesIO(pure_links.encode('utf-8')),
+            filename=f"My_Unique_Links_{user_id}_{ts_now}.txt",
+            caption=f"🔗 <b>فایل خالص لینک‌های اختصاصی شما</b> (<code>{len(user_links)}</code> لینک یکتا)",
+            parse_mode='HTML',
+        )
+        await context.bot.send_document(
+            chat_id=user_id,
+            document=io.BytesIO("\n".join(lines).encode('utf-8')),
+            filename=f"My_Links_Detailed_{user_id}_{ts_now}.txt",
+            caption=f"📱 <b>فایل کامل لینک‌های اختصاصی شما همراه با شماره و تاریخ</b>",
+            parse_mode='HTML',
+        )
+        await context.bot.send_message(
+            chat_id=user_id,
+            text="✅ فایل لینک‌های اختصاصی شما (کاملاً مجزا از سایر کاربران) ارسال شد.",
+            reply_markup=get_main_keyboard(is_admin(user_id), context.user_data.get('active_tag_name')),
+        )
         return
 
     if data == "finish_link_creation":
@@ -6413,6 +7348,253 @@ async def core_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data['admin_zip_action'] = None
         context.user_data['batch_collect_mode'] = None
         await query.edit_message_text("🎛 <b>داشبورد مدیریت پیشرفته سامانه:</b>", reply_markup=get_admin_keyboard(), parse_mode='HTML')
+
+    # ==========================================
+    # مدیریت سهمیه ساخت لینک، سقف نفرات و مسدودسازی (بلاک)
+    # ==========================================
+    elif data == "quota_panel":
+        context.user_data['admin_state'] = None
+        text, kb = await build_quota_panel_view()
+        await query.edit_message_text(text, reply_markup=kb, parse_mode='HTML')
+
+    elif data == "quota_set_max_creators":
+        cur_max = await get_max_link_creators()
+        cur_active = await redis_client.scard("quota:active_creators")
+        context.user_data['admin_state'] = 'waiting_for_max_creators'
+        await query.edit_message_text(
+            "🌍 <b>تنظیم سقف کل نفرات مجاز به ساخت لینک</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"📌 وضعیت فعلی: <code>{cur_active}</code> نفر فعال / سقف: <code>{cur_max if cur_max > 0 else 'نامحدود'}</code>\n\n"
+            "👇 لطفاً عدد جدید حداکثر تعداد نفرات را ارسال کنید:\n"
+            "▫️ مثال: <code>100</code> (حداکثر ۱۰۰ نفر بتوانند لینک بسازند)\n"
+            "▫️ عدد <code>0</code> برای برداشتن محدودیت (نامحدود)",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 انصراف و بازگشت", callback_data="quota_panel")]]),
+            parse_mode='HTML',
+        )
+
+    elif data == "quota_set_default_limit":
+        cur_def = await get_default_user_quota()
+        context.user_data['admin_state'] = 'waiting_for_default_quota'
+        await query.edit_message_text(
+            "🔢 <b>تنظیم سهمیه پیش‌فرض ساخت لینک برای هر کاربر</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"📌 سهمیه پیش‌فرض فعلی: <code>{format_quota_label(cur_def)}</code>\n\n"
+            "👇 لطفاً عدد جدید سهمیه پیش‌فرض را ارسال کنید:\n"
+            "▫️ مثال: <code>10</code> (هر کاربر حداکثر ۱۰ لینک)\n"
+            "▫️ عدد <code>0</code> (هیچ کاربری بدون سهمیه اختصاصی نتواند لینک بسازد)\n"
+            "▫️ عدد <code>-1</code> (نامحدود)",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 انصراف و بازگشت", callback_data="quota_panel")]]),
+            parse_mode='HTML',
+        )
+
+    elif data == "quota_manage_user_input":
+        context.user_data['admin_state'] = 'waiting_for_quota_user_lookup'
+        await query.edit_message_text(
+            "🔎 <b>مدیریت و ویرایش سهمیه کاربر با آیدی عددی</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "لطفاً یکی از فرمت‌های زیر را ارسال کنید:\n"
+            "▫️ فقط آیدی عددی برای باز کردن کارت مدیریت کاربر: <code>123456789</code>\n"
+            "▫️ یا آیدی عددی + عدد سهمیه برای تنظیم فوری: <code>123456789 25</code>\n"
+            "▫️ برای نامحدود کردن فوری: <code>123456789 -1</code>",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 انصراف و بازگشت", callback_data="quota_panel")]]),
+            parse_mode='HTML',
+        )
+
+    elif data.startswith("quota_users_list_"):
+        page_str = data.replace("quota_users_list_", "").strip()
+        page = int(page_str) if page_str.isdigit() else 0
+        all_uids = await get_all_known_user_ids()
+        per_page = 10
+        total_u = len(all_uids)
+        max_page = max(0, (total_u - 1) // per_page)
+        page = min(max(0, page), max_page)
+        slice_uids = all_uids[page * per_page : (page + 1) * per_page]
+
+        kb_rows = []
+        for uid_item in slice_uids:
+            prof = await get_user_profile(uid_item)
+            q_inf = await get_user_quota_info(uid_item)
+            icon = "🚫" if q_inf["blocked"] else ("👑" if is_admin(uid_item) else "✅")
+            lim_s = "♾" if q_inf["limit"] < 0 else str(q_inf["limit"])
+            btn_lbl = f"{icon} {prof['name'][:18]} ({uid_item}) | {q_inf['used']}/{lim_s}"
+            kb_rows.append([InlineKeyboardButton(btn_lbl, callback_data=f"quota_user_{uid_item}")])
+
+        nav_row = []
+        if page > 0:
+            nav_row.append(InlineKeyboardButton("⬅️ صفحه قبل", callback_data=f"quota_users_list_{page - 1}"))
+        if page < max_page:
+            nav_row.append(InlineKeyboardButton("صفحه بعد ➡️", callback_data=f"quota_users_list_{page + 1}"))
+        if nav_row:
+            kb_rows.append(nav_row)
+        kb_rows.append([InlineKeyboardButton("🔙 بازگشت به پنل سهمیه", callback_data="quota_panel")])
+
+        header_txt = (
+            f"📋 <b>لیست کاربران سامانه (کل: {total_u} نفر — صفحه {page + 1} از {max_page + 1})</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "روی هر کاربر کلیک کنید تا سهمیه او را ویرایش کنید، مسدود/رفع مسدودیت کنید یا لینک‌های اختصاصی او را ببینید:"
+        )
+        await query.edit_message_text(header_txt, reply_markup=InlineKeyboardMarkup(kb_rows), parse_mode='HTML')
+
+    elif data == "quota_blocked_list":
+        blocked_raw = await redis_client.smembers("blocked_users")
+        blocked_uids = sorted([int(x) for x in blocked_raw if str(x).isdigit()])
+        kb_rows = []
+        for uid_item in blocked_uids[:25]:
+            prof = await get_user_profile(uid_item)
+            kb_rows.append([InlineKeyboardButton(f"🚫 {prof['name'][:20]} ({uid_item})", callback_data=f"quota_user_{uid_item}")])
+        kb_rows.append([InlineKeyboardButton("🔙 بازگشت به پنل سهمیه", callback_data="quota_panel")])
+        msg_txt = (
+            f"🚫 <b>لیست کاربران مسدودشده ({len(blocked_uids)} نفر):</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            + ("برای رفع مسدودیت یا مشاهده جزئیات روی کاربر کلیک کنید:" if blocked_uids else "✅ هیچ کاربر مسدودشده‌ای وجود ندارد.")
+        )
+        await query.edit_message_text(msg_txt, reply_markup=InlineKeyboardMarkup(kb_rows), parse_mode='HTML')
+
+    elif data == "quota_migrate_legacy":
+        m_stats = await migrate_legacy_links_to_user_dbs(force=True)
+        panel_text, panel_kb = await build_quota_panel_view()
+        sync_banner = (
+            "✅ <b>همگام‌سازی لینک‌های قبلی کاربران انجام شد:</b>\n"
+            f"▫️ لینک‌های منتقل‌شده جدید: <code>{m_stats['migrated_links']}</code>\n"
+            f"▫️ کاربران بروزرسانی‌شده: <code>{m_stats['users_updated']}</code> نفر\n"
+            f"▫️ لینک‌های از قبل همگام‌شده: <code>{m_stats['skipped_existing']}</code>\n"
+            f"▫️ لینک‌های سیستمی بدون شناسه کاربر: <code>{m_stats['skipped_no_owner']}</code>\n\n"
+        )
+        await query.edit_message_text(sync_banner + panel_text, reply_markup=panel_kb, parse_mode='HTML')
+
+    elif data == "quota_discount_logs":
+        raw_dlogs = await redis_client.lrange("logs:discount_checks", 0, 9)
+        if not raw_dlogs:
+            txt = "📜 <b>تاریخچه لاگ‌های بررسی تخفیف</b>\n━━━━━━━━━━━━━━━━━━━━\nهنوز هیچ لاگی از بررسی تخفیف ثبت نشده است."
+        else:
+            lines_d = ["📜 <b>۱۰ گزارش لاگ اخیر بررسی تخفیف‌ها:</b>", "━━━━━━━━━━━━━━━━━━━━"]
+            for i_d, item_d in enumerate(raw_dlogs, 1):
+                try:
+                    rec_d = json.loads(item_d)
+                    lines_d.append(
+                        f"{i_d}. 🕒 <code>{html.escape(str(rec_d.get('timestamp', '-')))}</code> | <b>{html.escape(str(rec_d.get('source_title', '-')))}</b>\n"
+                        f"   👥 کل: <code>{rec_d.get('total_checked', 0)}</code> | 🎁 تخفیف‌دار: <code>{rec_d.get('with_discount', 0)}</code> ({rec_d.get('total_vouchers', 0)} کد) | "
+                        f"🔒 منقضی: <code>{rec_d.get('expired_401', 0)}</code> | ⚠️ خطا: <code>{rec_d.get('api_errors', 0)}</code>"
+                    )
+                except Exception:
+                    pass
+            txt = "\n".join(lines_d)
+        await query.edit_message_text(
+            txt[:4000],
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت به پنل سهمیه", callback_data="quota_panel")]]),
+            parse_mode='HTML',
+        )
+
+    elif data.startswith("quota_user_links_"):
+        t_uid_s = data.replace("quota_user_links_", "").strip()
+        if t_uid_s.isdigit():
+            t_uid = int(t_uid_s)
+            prof = await get_user_profile(t_uid)
+            isolated = await get_user_isolated_links(t_uid)
+            await send_filtered_links_bundle(
+                context.bot,
+                user_id,
+                isolated,
+                f"لینک‌های اختصاصی کاربر {prof['name']} ({t_uid})",
+                f"Isolated_User_{t_uid}",
+            )
+
+    elif data.startswith("quota_user_"):
+        t_uid_s = data.replace("quota_user_", "").strip()
+        if t_uid_s.isdigit():
+            context.user_data['admin_state'] = None
+            text, kb = await build_user_quota_card(int(t_uid_s))
+            await query.edit_message_text(text, reply_markup=kb, parse_mode='HTML')
+
+    elif data.startswith("quota_edit_limit_"):
+        t_uid_s = data.replace("quota_edit_limit_", "").strip()
+        if t_uid_s.isdigit():
+            t_uid = int(t_uid_s)
+            context.user_data['admin_state'] = 'waiting_for_user_quota_value'
+            context.user_data['quota_target_uid'] = t_uid
+            await query.edit_message_text(
+                f"✏️ <b>تعیین سقف جدید ساخت لینک برای کاربر <code>{t_uid}</code></b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "لطفاً عدد جدید را ارسال کنید:\n"
+                "▫️ عدد مثبت (مثلاً <code>50</code>): حداکثر ۵۰ لینک\n"
+                "▫️ عدد <code>0</code>: عدم اجازه ساخت لینک\n"
+                "▫️ عدد <code>-1</code>: نامحدود",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت به کارت کاربر", callback_data=f"quota_user_{t_uid}")]]),
+                parse_mode='HTML',
+            )
+
+    elif data.startswith("quota_adj_"):
+        parts = data.split("_")
+        if len(parts) == 4 and parts[2].isdigit():
+            t_uid = int(parts[2])
+            try:
+                delta = int(parts[3])
+            except Exception:
+                delta = 0
+            q_inf = await get_user_quota_info(t_uid)
+            base_lim = q_inf["limit"] if q_inf["limit"] >= 0 else q_inf["used"]
+            new_lim = max(0, base_lim + delta)
+            await set_user_custom_quota(t_uid, new_lim)
+            text, kb = await build_user_quota_card(t_uid)
+            await query.edit_message_text(text, reply_markup=kb, parse_mode='HTML')
+
+    elif data.startswith("quota_set_unlim_"):
+        t_uid_s = data.replace("quota_set_unlim_", "").strip()
+        if t_uid_s.isdigit():
+            t_uid = int(t_uid_s)
+            await set_user_custom_quota(t_uid, -1)
+            text, kb = await build_user_quota_card(t_uid)
+            await query.edit_message_text(text, reply_markup=kb, parse_mode='HTML')
+
+    elif data.startswith("quota_set_def_"):
+        t_uid_s = data.replace("quota_set_def_", "").strip()
+        if t_uid_s.isdigit():
+            t_uid = int(t_uid_s)
+            await clear_user_custom_quota(t_uid)
+            text, kb = await build_user_quota_card(t_uid)
+            await query.edit_message_text(text, reply_markup=kb, parse_mode='HTML')
+
+    elif data.startswith("quota_reset_used_"):
+        t_uid_s = data.replace("quota_reset_used_", "").strip()
+        if t_uid_s.isdigit():
+            t_uid = int(t_uid_s)
+            await reset_user_quota_used(t_uid)
+            text, kb = await build_user_quota_card(t_uid)
+            await query.edit_message_text(text, reply_markup=kb, parse_mode='HTML')
+
+    elif data.startswith("quota_block_"):
+        t_uid_s = data.replace("quota_block_", "").strip()
+        if t_uid_s.isdigit():
+            t_uid = int(t_uid_s)
+            await set_user_blocked(t_uid, True)
+            try:
+                await context.bot.send_message(chat_id=t_uid, text="🚫 دسترسی شما به ربات توسط مدیریت مسدود شد.")
+            except Exception:
+                pass
+            text, kb = await build_user_quota_card(t_uid)
+            await query.edit_message_text(text, reply_markup=kb, parse_mode='HTML')
+
+    elif data.startswith("quota_unblock_"):
+        t_uid_s = data.replace("quota_unblock_", "").strip()
+        if t_uid_s.isdigit():
+            t_uid = int(t_uid_s)
+            await set_user_blocked(t_uid, False)
+            try:
+                await context.bot.send_message(chat_id=t_uid, text="✅ مسدودیت حساب شما توسط مدیریت برطرف شد.")
+            except Exception:
+                pass
+            text, kb = await build_user_quota_card(t_uid)
+            await query.edit_message_text(text, reply_markup=kb, parse_mode='HTML')
+
+    elif data.startswith("quota_revoke_"):
+        t_uid_s = data.replace("quota_revoke_", "").strip()
+        if t_uid_s.isdigit():
+            t_uid = int(t_uid_s)
+            if not is_admin(t_uid):
+                await redis_client.srem("authorized_users", str(t_uid))
+                await redis_client.srem("quota:active_creators", str(t_uid))
+            text, kb = await build_user_quota_card(t_uid)
+            await query.edit_message_text(text, reply_markup=kb, parse_mode='HTML')
 
     elif data == "admin_addr_db":
         context.user_data['admin_state'] = 'waiting_addr_config_for_db'
@@ -7013,10 +8195,14 @@ async def core_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data.startswith("exp_user_"):
         target_uid = data.replace("exp_user_", "").strip()
-        all_recs = await collect_all_links_unified()
-        filtered = [r for r in all_recs if str(r.get("tg_id") or 0) == target_uid]
+        isolated_recs = await get_user_isolated_links(int(target_uid)) if target_uid.isdigit() else []
+        if isolated_recs:
+            filtered = isolated_recs
+        else:
+            all_recs = await collect_all_links_unified()
+            filtered = [r for r in all_recs if str(r.get("tg_id") or 0) == target_uid]
         u_name = filtered[0].get("tg_name", target_uid) if filtered else target_uid
-        await send_filtered_links_bundle(context.bot, user_id, filtered, f"لینک‌های کاربر {u_name}", f"User_{target_uid}")
+        await send_filtered_links_bundle(context.bot, user_id, filtered, f"لینک‌های اختصاصی کاربر {u_name}", f"User_{target_uid}")
 
     elif data == "admin_export":
         acc_keys = await redis_client.keys("account:*")
@@ -7056,12 +8242,21 @@ async def core_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("⚠️ <b>اخطار:</b> این عملیات تمامی اکانت‌ها و لینک‌های ثبت شده را حذف خواهد کرد.\nآیا تایید می‌کنید؟", reply_markup=InlineKeyboardMarkup(kb), parse_mode='HTML')
 
     elif data == "admin_clear_confirm":
-        for pattern in ["account:*", "acc_link:*", "phone_active_link:*", "link_meta:*", "order_snapshot:*", "order_rotated_count:*", "expired_link:*"]:
+        for pattern in [
+            "account:*", "acc_link:*", "phone_active_link:*", "link_meta:*",
+            "order_snapshot:*", "order_rotated_count:*", "expired_link:*",
+            "user_db:*"
+        ]:
             keys = await redis_client.keys(pattern)
             if keys:
                 await redis_client.delete(*keys)
         await redis_client.delete("global_link_logs")
-        await query.edit_message_text("🗑 عملیات پاکسازی کامل اکانت‌ها، لینک‌ها و سوابق با موفقیت انجام شد.", reply_markup=get_admin_keyboard())
+        await redis_client.delete("global_used_link_ids")
+        await redis_client.delete("quota:active_creators")
+        q_keys = await redis_client.keys("user_quota:*")
+        for qk in q_keys:
+            await redis_client.hset(qk, "used", "0")
+        await query.edit_message_text("🗑 عملیات پاکسازی کامل اکانت‌ها، لینک‌های کاربران و سوابق با موفقیت انجام شد.", reply_markup=get_admin_keyboard())
 
     elif data == "admin_toggle":
         current = await redis_client.get("settings:maintenance")
@@ -7216,6 +8411,76 @@ async def handle_admin_text_document(update: Update, context: ContextTypes.DEFAU
         await send_filtered_links_bundle(context.bot, user_id, filtered, f"آخرین {len(filtered)} لینک ساخته‌شده", f"Last_{len(filtered)}_Links")
         return
 
+    # ۳.۵. تنظیمات سهمیه ساخت لینک، سقف نفرات و مدیریت کاربران
+    if state == 'waiting_for_max_creators':
+        raw_val = clean_digits(update.message.text or "")
+        if not raw_val.isdigit():
+            await update.message.reply_text("❌ لطفاً فقط یک عدد صحیح غیرمنفی ارسال کنید (مثلاً <code>100</code> یا <code>0</code> برای نامحدود).", parse_mode='HTML')
+            return
+        new_max = await set_max_link_creators(int(raw_val))
+        context.user_data['admin_state'] = None
+        text, kb = await build_quota_panel_view()
+        lbl = f"{new_max} نفر" if new_max > 0 else "نامحدود ♾"
+        await update.message.reply_text(f"✅ سقف کل نفرات سازنده لینک روی <b>{lbl}</b> تنظیم شد.\n\n" + text, reply_markup=kb, parse_mode='HTML')
+        return
+
+    if state == 'waiting_for_default_quota':
+        raw_val = clean_digits(update.message.text or "")
+        try:
+            num_val = int(raw_val)
+            if num_val < -1:
+                raise ValueError()
+        except Exception:
+            await update.message.reply_text("❌ لطفاً یک عدد معتبر ارسال کنید (<code>-1</code> برای نامحدود، <code>0</code> یا عدد مثبت).", parse_mode='HTML')
+            return
+        new_def = await set_default_user_quota(num_val)
+        context.user_data['admin_state'] = None
+        text, kb = await build_quota_panel_view()
+        await update.message.reply_text(f"✅ سهمیه پیش‌فرض هر کاربر روی <b>{format_quota_label(new_def)}</b> تنظیم شد.\n\n" + text, reply_markup=kb, parse_mode='HTML')
+        return
+
+    if state == 'waiting_for_quota_user_lookup':
+        parts = clean_digits(update.message.text or "").split()
+        if not parts or not parts[0].isdigit():
+            await update.message.reply_text("❌ لطفاً آیدی عددی معتبر ارسال کنید (مثال: <code>123456789</code> یا <code>123456789 20</code>).", parse_mode='HTML')
+            return
+        t_uid = int(parts[0])
+        notice = ""
+        if len(parts) >= 2:
+            try:
+                q_num = int(parts[1])
+                if q_num < -1:
+                    raise ValueError()
+                await set_user_custom_quota(t_uid, q_num)
+                notice = f"✅ سهمیه کاربر <code>{t_uid}</code> به <b>{format_quota_label(q_num)}</b> تغییر یافت.\n\n"
+            except Exception:
+                await update.message.reply_text("❌ عدد سهمیه دوم نامعتبر است (از <code>-1</code>، <code>0</code> یا عدد مثبت استفاده کنید).", parse_mode='HTML')
+                return
+        context.user_data['admin_state'] = None
+        text, kb = await build_user_quota_card(t_uid)
+        await update.message.reply_text(notice + text, reply_markup=kb, parse_mode='HTML')
+        return
+
+    if state == 'waiting_for_user_quota_value':
+        t_uid = context.user_data.get('quota_target_uid')
+        raw_val = clean_digits(update.message.text or "")
+        try:
+            q_num = int(raw_val)
+            if q_num < -1:
+                raise ValueError()
+        except Exception:
+            await update.message.reply_text("❌ لطفاً عدد معتبر ارسال کنید (<code>-1</code> برای نامحدود، <code>0</code> یا عدد مثبت).", parse_mode='HTML')
+            return
+        if t_uid:
+            await set_user_custom_quota(int(t_uid), q_num)
+            context.user_data['admin_state'] = None
+            context.user_data['quota_target_uid'] = None
+            text, kb = await build_user_quota_card(int(t_uid))
+            await update.message.reply_text(f"✅ سهمیه کاربر <code>{t_uid}</code> به <b>{format_quota_label(q_num)}</b> بروزرسانی شد.\n\n" + text, reply_markup=kb, parse_mode='HTML')
+        else:
+            context.user_data['admin_state'] = None
+        return
+
     # ۴. دریافت و ذخیره هوشمند پروکسی‌ها (با نرمال‌ساز Main 9)
     if state == 'waiting_for_proxy':
         msg = await update.message.reply_text("⏳ در حال خواندن و استانداردسازی پروکسی‌ها...")
@@ -7334,12 +8599,23 @@ async def check_maintenance(update: Update) -> bool:
 
 
 async def start_login_process(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    if not await is_user_authorized(update.effective_user.id):
+    user = update.effective_user
+    await save_user_profile(user)
+    if not await is_user_authorized(user.id):
         await show_main_menu(update, context)
         return ConversationHandler.END
     if await check_maintenance(update):
         return ConversationHandler.END
-    if not await ensure_proxies_available(context.bot, update.effective_user.id, update.callback_query):
+    allowed, quota_reason = await check_user_link_quota(user.id)
+    if not allowed:
+        await update.callback_query.answer("⛔️ محدودیت سهمیه یا دسترسی", show_alert=True)
+        await update.callback_query.edit_message_text(
+            quota_reason,
+            reply_markup=get_main_keyboard(is_admin(user.id), context.user_data.get('active_tag_name')),
+            parse_mode='HTML',
+        )
+        return ConversationHandler.END
+    if not await ensure_proxies_available(context.bot, user.id, update.callback_query):
         return ConversationHandler.END
     await update.callback_query.answer()
 
@@ -7359,12 +8635,38 @@ async def start_login_process(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 async def request_otp(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    if not await is_user_authorized(update.effective_user.id):
+    user = update.effective_user
+    await save_user_profile(user)
+    if not await is_user_authorized(user.id):
         await show_main_menu(update, context)
         return ConversationHandler.END
     if await check_maintenance(update):
         return ConversationHandler.END
+    allowed, quota_reason = await check_user_link_quota(user.id)
+    if not allowed:
+        await update.message.reply_text(
+            quota_reason,
+            reply_markup=get_main_keyboard(is_admin(user.id), context.user_data.get('active_tag_name')),
+            parse_mode='HTML',
+        )
+        return ConversationHandler.END
     phone = clean_digits(update.message.text)
+    existing_user_link = await get_user_phone_link(user.id, phone)
+    if existing_user_link:
+        kb_dup = InlineKeyboardMarkup([
+            [InlineKeyboardButton("➕ ثبت شماره جدید دیگر", callback_data="user_login")],
+            [InlineKeyboardButton("🏠 بازگشت به صفحه اصلی", callback_data="main_menu")],
+        ])
+        await update.message.reply_text(
+            f"⚠️ <b>لینک یکتا برای شماره <code>{html.escape(phone)}</code> قبلاً در دیتابیس اختصاصی شما ثبت شده است!</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"🔗 لینک اختصاصی فعلی شما:\n<code>{html.escape(existing_user_link)}</code>\n\n"
+            "✨ برای حفظ یکتا بودن لینک‌های هر کاربر، از ساخت لینک تکراری برای همین شماره جلوگیری شد.",
+            reply_markup=kb_dup,
+            parse_mode='HTML',
+            disable_web_page_preview=True,
+        )
+        return ConversationHandler.END
 
     ttl = await redis_client.ttl(f"otp_cooldown:{phone}")
     if ttl > 0:
@@ -7592,42 +8894,72 @@ async def verify_otp_and_check_name(update: Update, context: ContextTypes.DEFAUL
 
 
 async def generate_and_send_link(update: Update, context: ContextTypes.DEFAULT_TYPE, status_msg) -> int:
-    auth_data = context.user_data.get('auth_data')
+    auth_data = context.user_data.get('auth_data') or {}
     phone = clean_digits(context.user_data.get('phone', 'نامشخص'))
     injection_json = format_for_injector(auth_data)
-    link_id = str(uuid.uuid4())[:12]
+    tg_user = update.effective_user
+    await save_user_profile(tg_user)
 
-    await redis_client.set(f"acc_link:{link_id}", json.dumps(injection_json, ensure_ascii=False))
-    final_url = f"{WEB_DOMAIN}/acc/{link_id}"
-    await redis_client.set(f"phone_active_link:{phone}", final_url)
+    ok, final_url, err_info = await save_user_isolated_link(
+        user_id=tg_user.id,
+        phone=phone,
+        injection_json=injection_json,
+        access_token=auth_data.get("access_token", ""),
+        refresh_token=auth_data.get("refresh_token", ""),
+        source="otp_login",
+        tg_name=tg_user.full_name or "نامشخص",
+        tg_user=tg_user.username or "",
+    )
+
+    if not ok:
+        if err_info == "duplicate_phone":
+            kb_dup = InlineKeyboardMarkup([
+                [InlineKeyboardButton("➕ افزودن شماره جدید", callback_data="user_login")],
+                [InlineKeyboardButton("📂 لینک‌های اختصاصی من", callback_data="my_isolated_links")],
+                [InlineKeyboardButton("🏠 بازگشت به صفحه اصلی", callback_data="main_menu")],
+            ])
+            await status_msg.edit_text(
+                f"⚠️ <b>شماره <code>{html.escape(phone)}</code> قبلاً در دیتابیس اختصاصی شما ثبت شده است!</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"🔗 لینک یکتای قبلی شما:\n<code>{html.escape(final_url)}</code>",
+                reply_markup=kb_dup,
+                parse_mode='HTML',
+                disable_web_page_preview=True,
+            )
+        else:
+            await status_msg.edit_text(
+                err_info,
+                reply_markup=get_main_keyboard(is_admin(tg_user.id), context.user_data.get('active_tag_name')),
+                parse_mode='HTML',
+            )
+        return ConversationHandler.END
 
     if 'session_links' not in context.user_data:
         context.user_data['session_links'] = []
     context.user_data['session_links'].append({"phone": phone, "link": final_url})
 
-    tg_user = update.effective_user
-    await register_link_metadata(
-        phone=phone,
-        link=final_url,
-        source="otp_login",
-        tg_id=tg_user.id,
-        tg_name=tg_user.full_name or "نامشخص",
-        tg_user=tg_user.username or ""
-    )
-
     count = len(context.user_data['session_links'])
+    q_info = await get_user_quota_info(tg_user.id)
+    if is_admin(tg_user.id):
+        quota_txt = "نامحدود (مدیر)"
+    else:
+        lim_lbl = format_quota_label(q_info["limit"])
+        rem_lbl = "نامحدود ♾" if q_info["remaining"] < 0 else f"{q_info['remaining']} لینک"
+        quota_txt = f"{q_info['used']} از {lim_lbl} (باقی‌مانده: {rem_lbl})"
 
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("➕ افزودن شماره جدید", callback_data="user_login")],
         [InlineKeyboardButton("📥 دریافت لیست لینک‌های این نوبت", callback_data="finish_link_creation")],
+        [InlineKeyboardButton("📂 لینک‌های اختصاصی من", callback_data="my_isolated_links")],
         [InlineKeyboardButton("🏠 بازگشت به صفحه اصلی", callback_data="main_menu")]
     ])
 
     text = (
         f"✨ <b>اتصال حساب <code>{phone}</code> با موفقیت انجام شد!</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"🔗 لینک اختصاصی بدون انقضا تولید و در سبد فعلی ثبت گردید.\n"
-        f"📦 <b>تعداد لینک‌های آماده تحویل در این نشست:</b> <code>{count}</code>\n\n"
+        f"🔗 لینک اختصاصی و یکتا در دیتابیس مجزای شما ثبت گردید.\n"
+        f"📦 <b>تعداد لینک‌های آماده تحویل در این نشست:</b> <code>{count}</code>\n"
+        f"📊 <b>وضعیت سهمیه شما:</b> <code>{quota_txt}</code>\n\n"
         "👇 برای ثبت خط بعدی یا دریافت خروجی نهایی، یکی از گزینه‌های زیر را انتخاب کنید:"
     )
     await status_msg.edit_text(text, reply_markup=kb, parse_mode='HTML')
@@ -7657,8 +8989,8 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 # راه‌اندازی اصلی
 # ==========================================
 CALLBACK_PATTERN = (
-    r"^(admin_|auth_|batch_|addr_preset_|token_exp_|exp_|post_order_|request_bot_access$|main_menu$|"
-    r"admin_panel$|finish_link_creation$|my_tags$|show_tag_)"
+    r"^(admin_|auth_|quota_|batch_|addr_preset_|token_exp_|exp_|post_order_|request_bot_access$|main_menu$|"
+    r"admin_panel$|finish_link_creation$|my_isolated_links$|my_tags$|show_tag_)"
 )
 
 
@@ -7669,6 +9001,9 @@ async def main():
         return
 
     await start_web_server()
+
+    # انتقال خودکار و یک‌باره لینک‌های قبلی کاربران به دیتابیس مجزای هر کاربر و اعمال در سهمیه
+    await migrate_legacy_links_to_user_dbs(force=False)
 
     application = Application.builder().token(BOT_TOKEN).build()
 
