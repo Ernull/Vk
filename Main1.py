@@ -4822,11 +4822,12 @@ BATCH_MODE_TITLES = {
     'user_update_profile': '👤 تکمیل و بروزرسانی پروفایل (نام و تاریخ تولد)',
     'user_check_token_exp_fast': '⏳ بررسی سریع زمان انقضای توکن و رفرش‌توکن (آفلاین)',
     'user_check_token_exp_online': '🌐 بررسی آنلاین اعتبار و انقضای توکن و رفرش‌توکن',
+    'admin_zip_delete_db': '🗑 حذف شماره‌های فایل ZIP/لینک از دیتابیس',
 }
 
 
-def get_batch_collector_keyboard(mode: str, zip_count: int, doc_count: int, url_count: int):
-    total_inputs = zip_count + doc_count + url_count
+def get_batch_collector_keyboard(mode: str, zip_count: int, doc_count: int, url_count: int, phone_count: int = 0):
+    total_inputs = zip_count + doc_count + url_count + phone_count
     kb = []
     if total_inputs > 0:
         parts = []
@@ -4836,8 +4837,15 @@ def get_batch_collector_keyboard(mode: str, zip_count: int, doc_count: int, url_
             parts.append(f"{url_count} لینک")
         if doc_count > 0:
             parts.append(f"{doc_count} سند")
+        if phone_count > 0:
+            parts.append(f"{phone_count} شماره")
         summary_label = " + ".join(parts) if parts else f"{total_inputs} مورد"
-        kb.append([InlineKeyboardButton(f"🚀 آغاز پردازش نهایی ({summary_label})", callback_data="batch_confirm_start")])
+        confirm_btn_text = (
+            f"🗑 تایید و حذف از دیتابیس ({summary_label})"
+            if mode == 'admin_zip_delete_db'
+            else f"🚀 آغاز پردازش نهایی ({summary_label})"
+        )
+        kb.append([InlineKeyboardButton(confirm_btn_text, callback_data="batch_confirm_start")])
         kb.append([InlineKeyboardButton("🧹 خالی کردن صف انتظار", callback_data="batch_clear_queue")])
     kb.append([InlineKeyboardButton("🔙 انصراف و بازگشت", callback_data="batch_cancel_collect")])
     return InlineKeyboardMarkup(kb)
@@ -4849,6 +4857,7 @@ def get_batch_collector_status_text(mode: str, user_data: dict) -> str:
     zip_cnt = sum(1 for x in queue if x['kind'] == 'zip')
     doc_cnt = sum(1 for x in queue if x['kind'] in ('txt', 'json'))
     url_cnt = sum(len(x.get('urls', [])) for x in queue if x['kind'] == 'urls')
+    phone_cnt = sum(len(x.get('phones', [])) for x in queue if x['kind'] == 'phones')
     total_size = sum(x.get('file_size', 0) for x in queue)
 
     if not queue:
@@ -4862,6 +4871,17 @@ def get_batch_collector_status_text(mode: str, user_data: dict) -> str:
                 "🔸 <b>فیلتر ضدتکرار:</b> حساب‌های موجود در دیتابیس به‌طور خودکار شناسایی و رد می‌شوند.\n\n"
                 "⚡️ پس از اتمام ارسال فایل‌ها، دکمه <b>«🚀 آغاز پردازش نهایی»</b> را لمس کنید:"
             )
+        elif mode == 'admin_zip_delete_db':
+            return (
+                f"🗑 <b>{title}</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "📤 فایل‌ها یا لیست مورد نظر خود را (مشابه چکر تخفیف) ارسال یا فوروارد نمایید:\n"
+                "▫️ آرشیوهای <code>.zip</code> (حساب‌های JSON، لیست لینک یا لیست شماره)\n"
+                "▫️ اسناد متنی <code>.txt</code> یا <code>.json</code>\n"
+                "▫️ ارسال مستقیم لینک‌ها یا شماره‌های موبایل در پیام متنی\n\n"
+                "⚠️ <b>توجه:</b> هر شماره‌ای که در دیتابیس وجود داشته باشد (اکانت، لینک فعال، متادیتا، سوابق خرید و دیتابیس اختصاصی کاربران) به‌صورت کامل پاک خواهد شد.\n\n"
+                "⚡️ پس از ارسال تمام موارد، روی <b>«🗑 تایید و حذف از دیتابیس»</b> کلیک کنید:"
+            )
         else:
             return (
                 f"💎 <b>{title}</b>\n"
@@ -4873,6 +4893,12 @@ def get_batch_collector_status_text(mode: str, user_data: dict) -> str:
                 "⚡️ پس از ارسال تمام موارد، روی <b>«🚀 آغاز پردازش نهایی»</b> کلیک کنید:"
             )
 
+    phone_line = f"▫️ شماره‌های متنی: <b><code>{phone_cnt}</code> مورد</b>\n" if phone_cnt > 0 else ""
+    action_hint = (
+        "✨ در صورت تمایل فایل‌های بیشتری بفرستید یا جهت شروع روی <b>«🗑 تایید و حذف از دیتابیس»</b> بزنید:"
+        if mode == 'admin_zip_delete_db'
+        else "✨ در صورت تمایل فایل‌های بیشتری بفرستید یا جهت شروع روی <b>«🚀 آغاز پردازش نهایی»</b> بزنید:"
+    )
     return (
         f"📥 <b>{title}</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
@@ -4880,8 +4906,9 @@ def get_batch_collector_status_text(mode: str, user_data: dict) -> str:
         f"▫️ بسته‌های ZIP: <b><code>{zip_cnt}</code> عدد</b>\n"
         f"▫️ اسناد TXT/JSON: <b><code>{doc_cnt}</code> عدد</b>\n"
         f"▫️ لینک‌های متنی: <b><code>{url_cnt}</code> مورد</b>\n"
+        f"{phone_line}"
         f"▫️ حجم کل داده‌ها: <code>{format_bytes(total_size)}</code>\n\n"
-        "✨ در صورت تمایل فایل‌های بیشتری بفرستید یا جهت شروع روی <b>«🚀 آغاز پردازش نهایی»</b> بزنید:"
+        f"{action_hint}"
     )
 
 
@@ -4895,9 +4922,10 @@ async def _delayed_update_collector_ui(bot, chat_id: int, user_data: dict):
     zip_cnt = sum(1 for x in queue if x['kind'] == 'zip')
     doc_cnt = sum(1 for x in queue if x['kind'] in ('txt', 'json'))
     url_cnt = sum(len(x.get('urls', [])) for x in queue if x['kind'] == 'urls')
+    phone_cnt = sum(len(x.get('phones', [])) for x in queue if x['kind'] == 'phones')
 
     text = get_batch_collector_status_text(mode, user_data)
-    kb = get_batch_collector_keyboard(mode, zip_cnt, doc_cnt, url_cnt)
+    kb = get_batch_collector_keyboard(mode, zip_cnt, doc_cnt, url_cnt, phone_cnt)
     msg_id = user_data.get('batch_status_msg_id')
 
     if msg_id:
@@ -4975,6 +5003,18 @@ async def enqueue_batch_input_message(update: Update, context: ContextTypes.DEFA
                     "file_size": len(txt)
                 })
                 added = True
+            elif mode == 'admin_zip_delete_db':
+                phones_in_text = extract_phones_from_text(txt)
+                if phones_in_text:
+                    queue.append({
+                        "kind": "phones",
+                        "phones": phones_in_text,
+                        "file_size": len(txt)
+                    })
+                    added = True
+                else:
+                    await msg.reply_text("⚠️ هیچ فایل، لینک یا شماره معتبری یافت نشد. لطفاً فایل `.zip` / `.txt` / `.json`، لینک یا شماره موبایل بفرستید.")
+                    return True
             else:
                 await msg.reply_text("⚠️ هیچ لینک معتبری در متن یافت نشد. لطفاً فایل `.zip` / `.txt` بفرستید یا روی دکمه «✅ تایید و شروع عملیات» بزنید.")
                 return True
@@ -6374,6 +6414,446 @@ async def process_user_submitted_targets_batch(bot, chat_id: int, mode: str, bat
         await bot.send_message(chat_id=chat_id, text="🎛 بازگشت به داشبورد مدیریت:", reply_markup=get_admin_keyboard())
 
 
+
+def normalize_iran_phone(raw_val: str) -> str:
+    """نرمال‌سازی شماره موبایل به فرمت استاندارد 09xxxxxxxxx"""
+    if not raw_val:
+        return ""
+    cleaned = clean_digits(str(raw_val))
+    digits_only = re.sub(r'\D+', '', cleaned)
+    if not digits_only:
+        return ""
+    if digits_only.startswith('0098') and len(digits_only) == 14:
+        digits_only = '0' + digits_only[4:]
+    elif digits_only.startswith('98') and len(digits_only) == 12:
+        digits_only = '0' + digits_only[2:]
+    elif digits_only.startswith('9') and len(digits_only) == 10:
+        digits_only = '0' + digits_only
+    return digits_only
+
+
+def extract_phones_from_text(text: str) -> list:
+    """استخراج تمامی شماره‌های موبایل ایران از متن خام و تبدیل به فرمت 09xxxxxxxxx"""
+    if not text:
+        return []
+    cleaned = clean_digits(text)
+    found = []
+    for m in re.finditer(r'(?<!\d)(?:\+?98|0098|0)?(9\d{9})(?!\d)', cleaned):
+        found.append('0' + m.group(1))
+    return list(dict.fromkeys(found))
+
+
+def _extract_phone_from_json_entry(parsed, fallback_name: str = "") -> list:
+    """استخراج یک یا چند شماره از فایل JSON اکانت (تکی یا دیکشنری توکن‌ها)"""
+    phones = []
+    if isinstance(parsed, dict):
+        if 'cookies' in parsed or 'origins' in parsed or 'access_token' in parsed:
+            _, _, extr_p = extract_tokens_from_json_data(parsed)
+            norm = normalize_iran_phone(extr_p) if extr_p else ""
+            if norm:
+                phones.append(norm)
+            else:
+                from_name = extract_phones_from_text(fallback_name)
+                if from_name:
+                    phones.extend(from_name)
+                else:
+                    stem = normalize_iran_phone(os.path.splitext(os.path.basename(fallback_name))[0])
+                    if len(stem) >= 10:
+                        phones.append(stem)
+        else:
+            for k, v in parsed.items():
+                if isinstance(v, dict) and (v.get('access_token') or v.get('refresh_token') or v.get('mobilePhone')):
+                    norm_k = normalize_iran_phone(v.get('mobilePhone') or k)
+                    if norm_k:
+                        phones.append(norm_k)
+    return list(dict.fromkeys(phones))
+
+
+async def extract_phones_from_batch_item_for_delete(bot, item: dict, loop) -> tuple:
+    """
+    استخراج شماره‌های موبایل از هر آیتم صف دسته‌ای (ZIP، JSON، TXT، لینک یا متن شماره)
+    مشابه سازوکار چکر تخفیف فایل/لینک.
+    خروجی: (phones_with_source: list[tuple[str, str]], invalid_count: int, logs: list[str])
+    """
+    kind = item.get("kind")
+    results = []
+    invalid_count = 0
+    logs = []
+
+    async def _resolve_url_to_phone(u: str, src_label: str):
+        nonlocal invalid_count
+        lid = u.split('/acc/')[-1].strip() if '/acc/' in u else None
+        if lid:
+            raw_meta = await redis_client.get(f"link_meta:{lid}")
+            if raw_meta:
+                try:
+                    m_obj = json.loads(raw_meta)
+                    p = normalize_iran_phone(m_obj.get("phone", ""))
+                    if p:
+                        results.append((p, src_label))
+                        return
+                except Exception:
+                    pass
+        data, _ = await resolve_account_data_from_url(u, loop)
+        if isinstance(data, dict):
+            _, _, extr_p = extract_tokens_from_json_data(data)
+            p = normalize_iran_phone(extr_p) if extr_p else ""
+            if p:
+                results.append((p, src_label))
+                return
+        invalid_count += 1
+        logs.append(f"⚠️ عدم امکان استخراج شماره از لینک: {u[:80]}\n")
+
+    if kind == "phones":
+        for p in item.get("phones", []):
+            norm = normalize_iran_phone(p)
+            if norm:
+                results.append((norm, "متن ارسالی"))
+        return results, invalid_count, logs
+
+    if kind == "urls":
+        for u in item.get("urls", []):
+            await _resolve_url_to_phone(u, "لینک مستقیم")
+        return results, invalid_count, logs
+
+    file_id = item.get("file_id")
+    fname = item.get("file_name", "file")
+    if not file_id:
+        return results, invalid_count, logs
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        local_path = os.path.join(temp_dir, fname)
+        tg_file = await bot.get_file(file_id)
+        await tg_file.download_to_drive(local_path)
+
+        if kind == "zip":
+            try:
+                with zipfile.ZipFile(local_path, 'r') as zf:
+                    for info in zf.infolist():
+                        if info.is_dir() or '__MACOSX' in info.filename:
+                            continue
+                        base_name = os.path.basename(info.filename)
+                        if not base_name or base_name.startswith('.'):
+                            continue
+                        raw_bytes = zf.read(info.filename)
+                        raw_text = raw_bytes.decode('utf-8', errors='ignore')
+                        lower_b = base_name.lower()
+
+                        if lower_b.endswith('.json'):
+                            matched_any = False
+                            try:
+                                parsed = json.loads(raw_text)
+                                found_ps = _extract_phone_from_json_entry(parsed, base_name)
+                                if found_ps:
+                                    for p in found_ps:
+                                        results.append((p, f"{fname}/{base_name}"))
+                                    matched_any = True
+                            except Exception:
+                                pass
+                            if not matched_any:
+                                urls_in = re.findall(r'(https?://[^\s"<>]+)', raw_text)
+                                for u in urls_in:
+                                    await _resolve_url_to_phone(u, f"{fname}/{base_name}")
+                                    matched_any = True
+                                if not matched_any:
+                                    raw_ps = extract_phones_from_text(base_name) or extract_phones_from_text(raw_text)
+                                    if raw_ps:
+                                        for p in raw_ps:
+                                            results.append((p, f"{fname}/{base_name}"))
+                                    else:
+                                        invalid_count += 1
+                                        logs.append(f"⚠️ شماره‌ای در فایل {fname}/{base_name} یافت نشد.\n")
+
+                        elif lower_b.endswith(('.txt', '.csv', '.log')):
+                            urls_in = re.findall(r'(https?://[^\s]+)', raw_text)
+                            for u in urls_in:
+                                await _resolve_url_to_phone(u, f"{fname}/{base_name}")
+                            for p in extract_phones_from_text(raw_text):
+                                results.append((p, f"{fname}/{base_name}"))
+            except Exception as e:
+                invalid_count += 1
+                logs.append(f"❌ خطا در باز کردن فایل ZIP ({fname}): {e}\n")
+
+        elif kind == "json":
+            try:
+                with open(local_path, 'r', encoding='utf-8', errors='ignore') as f:
+                    raw_text = f.read()
+                parsed = json.loads(raw_text)
+                found_ps = _extract_phone_from_json_entry(parsed, fname)
+                if found_ps:
+                    for p in found_ps:
+                        results.append((p, fname))
+                else:
+                    invalid_count += 1
+                    logs.append(f"⚠️ شماره‌ای در فایل JSON ({fname}) یافت نشد.\n")
+            except Exception as e:
+                invalid_count += 1
+                logs.append(f"❌ خطا در خواندن فایل JSON ({fname}): {e}\n")
+
+        elif kind == "txt":
+            try:
+                with open(local_path, 'r', encoding='utf-8', errors='ignore') as f:
+                    raw_text = f.read()
+                urls_in = re.findall(r'(https?://[^\s]+)', raw_text)
+                for u in urls_in:
+                    await _resolve_url_to_phone(u, fname)
+                for p in extract_phones_from_text(raw_text):
+                    results.append((p, fname))
+            except Exception as e:
+                invalid_count += 1
+                logs.append(f"❌ خطا در خواندن فایل متنی ({fname}): {e}\n")
+
+    return results, invalid_count, logs
+
+
+async def process_batch_delete_from_db(bot, chat_id: int, batch_items: list):
+    """
+    دریافت دسته‌ای فایل‌های ZIP/JSON/TXT/لینک/شماره (مشابه چکر تخفیف)
+    و حذف کامل شماره‌هایی که در دیتابیس وجود دارند به همراه لینک‌های فعال، متادیتا و سوابق.
+    """
+    ts = int(time.time())
+    start_time = time.time()
+    total_batches = len(batch_items)
+
+    live_msg = await bot.send_message(
+        chat_id=chat_id,
+        text=(
+            f"🗑 <b>شروع استخراج شماره‌ها از {total_batches} ورودی ارسالی...</b>\n"
+            "⏳ لطفاً منتظر بمانید."
+        ),
+        parse_mode='HTML'
+    )
+
+    async with zip_queue_lock:
+        loop = asyncio.get_running_loop()
+        extracted_map = {}  # phone -> first_source
+        total_raw_entries = 0
+        invalid_entries = 0
+        detail_logs = []
+
+        for idx_b, b_item in enumerate(batch_items, 1):
+            src_name = b_item.get("file_name") or b_item.get("kind", "item")
+            try:
+                pairs, inv_cnt, item_logs = await extract_phones_from_batch_item_for_delete(bot, b_item, loop)
+                total_raw_entries += len(pairs)
+                invalid_entries += inv_cnt
+                detail_logs.extend(item_logs)
+                for p, p_src in pairs:
+                    if p and p not in extracted_map:
+                        extracted_map[p] = p_src
+            except Exception as e:
+                invalid_entries += 1
+                detail_logs.append(f"❌ خطا در پردازش ورودی {src_name}: {e}\n")
+
+            if idx_b % 5 == 0 or idx_b == total_batches:
+                try:
+                    await live_msg.edit_text(
+                        f"🔍 <b>در حال استخراج شماره‌ها از بسته‌های ارسالی...</b>\n"
+                        f"📦 ورودی‌های بررسی‌شده: <code>{idx_b}/{total_batches}</code>\n"
+                        f"📱 شماره‌های یکتای استخراج‌شده: <b><code>{len(extracted_map)}</code></b>",
+                        parse_mode='HTML'
+                    )
+                except Exception:
+                    pass
+
+        unique_phones = list(extracted_map.keys())
+        if not unique_phones:
+            try:
+                await live_msg.edit_text(
+                    "⚠️ <b>هیچ شماره معتبری در فایل‌ها یا ورودی‌های ارسالی یافت نشد.</b>",
+                    parse_mode='HTML'
+                )
+            except Exception:
+                pass
+            await bot.send_message(chat_id=chat_id, text="🎛 بازگشت به داشبورد مدیریت:", reply_markup=get_admin_keyboard())
+            return
+
+        try:
+            await live_msg.edit_text(
+                f"🗄 <b>در حال ایندکس‌گذاری دیتابیس و حذف شماره‌های منطبق ({len(unique_phones)} شماره یکتا)...</b>",
+                parse_mode='HTML'
+            )
+        except Exception:
+            pass
+
+        # ساخت ایندکس سریع از کلیدهای دیتابیس
+        acc_map = {}
+        for k in await redis_client.keys("account:*"):
+            np = normalize_iran_phone(k.replace("account:", ""))
+            if np:
+                acc_map.setdefault(np, []).append(k)
+
+        active_link_map = {}
+        for k in await redis_client.keys("phone_active_link:*"):
+            np = normalize_iran_phone(k.replace("phone_active_link:", ""))
+            if np:
+                active_link_map.setdefault(np, []).append(k)
+
+        meta_lids_map = {}
+        meta_keys = await redis_client.keys("link_meta:*")
+        for chunk_start in range(0, len(meta_keys), 200):
+            chunk = meta_keys[chunk_start:chunk_start + 200]
+            vals = await redis_client.mget(chunk)
+            for mk, raw_m in zip(chunk, vals):
+                if not raw_m:
+                    continue
+                try:
+                    m_obj = json.loads(raw_m)
+                    np = normalize_iran_phone(m_obj.get("phone", ""))
+                    if np:
+                        lid = mk.replace("link_meta:", "").strip()
+                        if lid:
+                            meta_lids_map.setdefault(np, set()).add(lid)
+                except Exception:
+                    pass
+
+        user_db_map = {}
+        for u_key in await redis_client.keys("user_db:*:phones"):
+            parts = u_key.split(":")
+            if len(parts) == 3 and parts[1].isdigit():
+                uid_str = parts[1]
+                members = await redis_client.smembers(u_key)
+                for m_p in members:
+                    np = normalize_iran_phone(m_p)
+                    if np:
+                        user_db_map.setdefault(np, set()).add((uid_str, m_p))
+
+        deleted_phones = []
+        not_found_phones = []
+        deleted_links_count = 0
+        total_unique = len(unique_phones)
+        last_edit_time = 0.0
+
+        for idx_p, phone in enumerate(unique_phones, 1):
+            src_lbl = extracted_map[phone]
+            in_acc = phone in acc_map
+            in_active = phone in active_link_map
+            in_meta = phone in meta_lids_map
+            in_user_db = phone in user_db_map
+
+            if in_acc or in_active or in_meta or in_user_db:
+                keys_to_delete = set()
+                lids_to_delete = set(meta_lids_map.get(phone, set()))
+
+                for ak in acc_map.get(phone, []):
+                    keys_to_delete.add(ak)
+
+                for alk in active_link_map.get(phone, []):
+                    keys_to_delete.add(alk)
+                    active_url = await redis_client.get(alk)
+                    if active_url and "/acc/" in active_url:
+                        lid = active_url.split("/acc/")[-1].strip()
+                        if lid:
+                            lids_to_delete.add(lid)
+
+                keys_to_delete.add(f"order_snapshot:{phone}")
+                keys_to_delete.add(f"order_rotated_count:{phone}")
+
+                for uid_str, raw_member in user_db_map.get(phone, set()):
+                    u_plink_key = f"user_db:{uid_str}:phone_link:{raw_member}"
+                    u_acc_key = f"user_db:{uid_str}:account:{raw_member}"
+                    u_url = await redis_client.get(u_plink_key)
+                    if u_url and "/acc/" in u_url:
+                        lid = u_url.split("/acc/")[-1].strip()
+                        if lid:
+                            lids_to_delete.add(lid)
+                    u_acc_data = await redis_client.hgetall(u_acc_key)
+                    if u_acc_data.get("link_id"):
+                        lids_to_delete.add(u_acc_data["link_id"].strip())
+
+                    keys_to_delete.add(u_plink_key)
+                    keys_to_delete.add(u_acc_key)
+                    await redis_client.srem(f"user_db:{uid_str}:phones", raw_member)
+                    for lid in lids_to_delete:
+                        await redis_client.hdel(f"user_db:{uid_str}:links", lid)
+                        await redis_client.srem(f"user_db:{uid_str}:link_ids", lid)
+
+                for lid in lids_to_delete:
+                    keys_to_delete.add(f"acc_link:{lid}")
+                    keys_to_delete.add(f"link_meta:{lid}")
+                    keys_to_delete.add(f"expired_link:{lid}")
+
+                if keys_to_delete:
+                    await redis_client.delete(*list(keys_to_delete))
+
+                deleted_links_count += len(lids_to_delete)
+                deleted_phones.append(phone)
+                detail_logs.append(
+                    f"[{time.strftime('%H:%M:%S')}] 🗑 حذف شد: {phone} | منبع: {src_lbl} | لینک‌های پاک‌شده: {len(lids_to_delete)}\n"
+                )
+            else:
+                not_found_phones.append(phone)
+                detail_logs.append(
+                    f"[{time.strftime('%H:%M:%S')}] ➖ در دیتابیس وجود نداشت: {phone} | منبع: {src_lbl}\n"
+                )
+
+            now = time.time()
+            if (now - last_edit_time >= 2.0) or (idx_p == total_unique):
+                last_edit_time = now
+                pct = int((idx_p / max(total_unique, 1)) * 100)
+                filled = int(12 * pct / 100)
+                bar = "▰" * filled + "▱" * (12 - filled)
+                try:
+                    await live_msg.edit_text(
+                        f"🗑 <b>در حال بررسی و حذف شماره‌ها از دیتابیس...</b>\n"
+                        f"<code>[{bar}] {pct}%</code> — <b>{idx_p}/{total_unique}</b>\n\n"
+                        f"✅ <b>حذف‌شده از دیتابیس:</b> <code>{len(deleted_phones)}</code>\n"
+                        f"➖ <b>موجود نبود (رد شد):</b> <code>{len(not_found_phones)}</code>",
+                        parse_mode='HTML'
+                    )
+                except Exception:
+                    pass
+
+        try:
+            await live_msg.delete()
+        except Exception:
+            pass
+
+        elapsed_sec = max(0, int(time.time() - start_time))
+        mins, secs = divmod(elapsed_sec, 60)
+        dur_str = f"{mins} دقیقه و {secs} ثانیه" if mins > 0 else f"{secs} ثانیه"
+
+        summary_text = (
+            "🗑 <b>عملیات بررسی و حذف شماره‌های فایل‌های ارسالی از دیتابیس پایان یافت.</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"📦 <b>تعداد بسته‌های ارسالی:</b> <code>{total_batches}</code>\n"
+            f"📱 <b>کل شماره‌های یکتای استخراج‌شده:</b> <code>{total_unique}</code> (از <code>{total_raw_entries}</code> رکورد)\n"
+            f"✅ <b>حذف‌شده از دیتابیس:</b> <b><code>{len(deleted_phones)}</code></b> شماره (<code>{deleted_links_count}</code> لینک مرتبط پاک شد)\n"
+            f"➖ <b>در دیتابیس وجود نداشت:</b> <code>{len(not_found_phones)}</code> شماره\n"
+            f"⚠️ <b>موارد نامعتبر / فاقد شماره:</b> <code>{invalid_entries}</code>\n"
+            f"⏱ <b>مدت اجرا:</b> <code>{dur_str}</code>"
+        )
+        await bot.send_message(chat_id=chat_id, text=summary_text, parse_mode='HTML')
+
+        if deleted_phones:
+            del_txt = "\n".join(deleted_phones)
+            await bot.send_document(
+                chat_id=chat_id,
+                document=io.BytesIO(del_txt.encode('utf-8')),
+                filename=f"Deleted_From_DB_Phones_{ts}.txt",
+                caption=f"🗑 لیست شماره‌های حذف‌شده از دیتابیس ({len(deleted_phones)} شماره)"
+            )
+
+        try:
+            full_log = (
+                f"=== گزارش حذف دسته‌ای شماره‌ها از دیتابیس | {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n"
+                f"کل شماره‌های یکتا: {total_unique} | حذف‌شده: {len(deleted_phones)} | "
+                f"موجود نبود: {len(not_found_phones)} | نامعتبر: {invalid_entries}\n"
+                + "=" * 65 + "\n\n"
+                + "".join(detail_logs)
+            )
+            await bot.send_document(
+                chat_id=chat_id,
+                document=io.BytesIO(full_log.encode('utf-8')),
+                filename=f"Delete_From_DB_Log_{ts}.txt",
+                caption="📄 لاگ کامل عملیات حذف شماره‌ها از دیتابیس"
+            )
+        except Exception as e:
+            logging.error(f"Error sending delete batch log: {e}")
+
+        await bot.send_message(chat_id=chat_id, text="🎛 بازگشت به داشبورد مدیریت:", reply_markup=get_admin_keyboard())
+
+
 async def trigger_batch_processing(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """آغاز عملیات پس از تایید نهایی کاربر روی فایل‌های زیپ / لینک‌های جمع‌آوری شده"""
     user_id = update.effective_user.id
@@ -6415,6 +6895,11 @@ async def trigger_batch_processing(update: Update, context: ContextTypes.DEFAULT
 
     if mode == 'zip_to_link':
         asyncio.create_task(process_batch_zips_to_links(context.bot, user_id, queue))
+    elif mode == 'admin_zip_delete_db':
+        if not is_admin(user_id):
+            await context.bot.send_message(chat_id=user_id, text="⛔️ فقط مدیر سامانه مجاز به اجرای این عملیات است.")
+            return
+        asyncio.create_task(process_batch_delete_from_db(context.bot, user_id, queue))
     else:
         asyncio.create_task(process_user_submitted_targets_batch(context.bot, user_id, mode, queue, addr_config, addr_desc))
 
@@ -6545,6 +7030,9 @@ def get_admin_keyboard(active_tag_name=None):
             InlineKeyboardButton("👥 گزارش کارکرد کاربران", callback_data="admin_users_report")
         ],
         # ۱۱. بخش کنترل ربات و پاکسازی دیتابیس
+        [
+            InlineKeyboardButton("🗑 حذف شماره‌های ZIP/فایل از دیتابیس", callback_data="admin_zip_delete_db")
+        ],
         [
             InlineKeyboardButton("⚡ روشن/خاموش کردن ربات", callback_data="admin_toggle"),
             InlineKeyboardButton("🔥 تخلیه کامل دیتابیس", callback_data="admin_clear")
@@ -8236,6 +8724,17 @@ async def core_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         json_data = json.dumps(exported_data, indent=4, ensure_ascii=False)
         file_out = io.BytesIO(json_data.encode('utf-8'))
         await context.bot.send_document(chat_id=user_id, document=file_out, filename=f"Tokens_DB_{int(time.time())}.json", caption=f"🔑 فایل آخرین توکن‌های استخراج شده ({len(exported_data)} شماره)")
+
+    elif data == "admin_zip_delete_db":
+        context.user_data['batch_collect_mode'] = 'admin_zip_delete_db'
+        context.user_data['admin_state'] = None
+        context.user_data['batch_items_queue'] = []
+        status_msg = await query.edit_message_text(
+            text=get_batch_collector_status_text('admin_zip_delete_db', context.user_data),
+            reply_markup=get_batch_collector_keyboard('admin_zip_delete_db', 0, 0, 0),
+            parse_mode='HTML'
+        )
+        context.user_data['batch_status_msg_id'] = status_msg.message_id
 
     elif data == "admin_clear":
         kb = [[InlineKeyboardButton("✅ تایید عملیات حذف کل دیتابیس", callback_data="admin_clear_confirm"), InlineKeyboardButton("❌ انصراف", callback_data="admin_panel")]]
