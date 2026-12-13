@@ -31,6 +31,7 @@ from telegram.ext import (
 )
 import logging
 import warnings
+import hmac
 warnings.filterwarnings("ignore", message=".*per_message.*", category=UserWarning)
 
 logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
@@ -6942,9 +6943,235 @@ async def web_handler_get_account(request):
     return web.json_response({"error": "لینک نامعتبر است یا منقضی شده است."}, status=404)
 
 
-async def start_web_server():
+def _web_admin_authorized(request):
+    password = os.environ.get("WEB_ADMIN_PASSWORD", "").strip()
+    if not password:
+        return False
+    username = os.environ.get("WEB_ADMIN_USER", "admin").strip()
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Basic "):
+        return False
+    try:
+        raw = base64.b64decode(auth.split(" ", 1)[1]).decode("utf-8")
+        supplied_user, supplied_password = raw.split(":", 1)
+    except Exception:
+        return False
+    return (
+        hmac.compare_digest(supplied_user, username)
+        and hmac.compare_digest(supplied_password, password)
+    )
+
+
+@web.middleware
+async def web_admin_middleware(request, handler):
+    if request.path == "/acc" or request.path.startswith("/acc/"):
+        return await handler(request)
+    if not _web_admin_authorized(request):
+        if request.headers.get("Accept", "").startswith("application/json"):
+            return web.json_response({"error": "احراز هویت مدیر الزامی است."}, status=401)
+        return web.Response(
+            text="WEB_ADMIN_PASSWORD تنظیم نشده یا اطلاعات ورود معتبر نیست.",
+            status=401,
+            headers={"WWW-Authenticate": 'Basic realm="Okala Admin Panel"', "Content-Type": "text/plain; charset=utf-8"},
+        )
+    return await handler(request)
+
+
+async def web_panel_handler(request):
+    users = await get_all_known_user_ids()
+    cards = []
+    for uid in users:
+        if is_admin(uid):
+            continue
+        prof = await get_user_profile(uid)
+        info = await get_user_quota_info(uid)
+        status = "مسدود" if info["blocked"] else ("فعال" if info["authorized"] else "در انتظار تایید")
+        cards.append({
+            "id": uid,
+            "name": prof["name"],
+            "username": prof["username"],
+            "last_seen": prof["last_seen"],
+            "status": status,
+            "blocked": info["blocked"],
+            "authorized": info["authorized"],
+            "used": info["used"],
+            "limit": info["limit"],
+            "links": info["isolated_count"],
+        })
+
+    cards.sort(key=lambda item: (item["status"] != "در انتظار تایید", item["status"] != "فعال", item["name"]))
+    rows = []
+    for item in cards:
+        limit_label = "نامحدود" if item["limit"] < 0 else str(item["limit"])
+        status_class = "blocked" if item["blocked"] else ("active" if item["authorized"] else "pending")
+        username = f'<span class="muted">@{html.escape(item["username"])}</span>' if item["username"] else ""
+        rows.append(
+            "<tr>"
+            f'<td><strong>{html.escape(item["name"])}</strong><br>{username}</td>'
+            f'<td><code>{item["id"]}</code></td>'
+            f'<td><span class="status {status_class}">{item["status"]}</span></td>'
+            f'<td>{item["used"]} / {limit_label}</td>'
+            f'<td>{item["links"]}</td>'
+            f'<td>{html.escape(item["last_seen"])}</td>'
+            '<td class="actions">'
+            f'<button onclick="setQuota({item["id"]}, prompt(\'سهمیه جدید (-1 نامحدود، 0 بدون سهمیه):\', \'{item["limit"]}\'))">سهمیه</button>'
+            + (f'<button class="danger" onclick="setState({item["id"]}, \'unblock\')">رفع بلاک</button>' if item["blocked"] else f'<button class="danger" onclick="setState({item["id"]}, \'block\')">بلاک</button>')
+            + (f'<button onclick="setState({item["id"]}, \'revoke\')">لغو دسترسی</button>' if item["authorized"] else f'<button onclick="setState({item["id"]}, \'authorize\')">تایید</button>')
+            + f'<button onclick="runDiscount({item["id"]})">تخفیف‌ها</button>'
+            "</td></tr>"
+        )
+
+    max_creators = await get_max_link_creators()
+    default_quota = await get_default_user_quota()
+    authorized_count = await redis_client.scard("authorized_users")
+    blocked_count = await redis_client.scard("blocked_users")
+    active_count = await redis_client.scard("quota:active_creators")
+    discount_logs = await redis_client.lrange("logs:discount_checks", 0, 19)
+    discount_rows = []
+    for raw in discount_logs:
+        try:
+            record = json.loads(raw)
+            discount_rows.append(
+                "<tr>"
+                f'<td>{html.escape(record.get("timestamp", "-"))}</td>'
+                f'<td>{html.escape(record.get("source_title", "-"))}</td>'
+                f'<td>{record.get("total_checked", 0)}</td>'
+                f'<td>{record.get("with_discount", 0)}</td>'
+                f'<td>{record.get("total_vouchers", 0)}</td>'
+                f'<td>{html.escape(record.get("duration", "-"))}</td>'
+                "</tr>"
+            )
+        except Exception:
+            continue
+
+    table_rows = "".join(rows) or '<tr><td colspan="7" class="empty">کاربری یافت نشد</td></tr>'
+    log_rows = "".join(discount_rows) or '<tr><td colspan="6" class="empty">هنوز بررسی تخفیفی ثبت نشده است</td></tr>'
+    default_label = "نامحدود" if default_quota < 0 else str(default_quota)
+    html_text = f"""<!doctype html>
+<html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>پنل مدیریت اکالا</title><style>
+*{{box-sizing:border-box}}body{{margin:0;background:#0b1020;color:#e8edf7;font-family:Tahoma,sans-serif}}header{{padding:22px 28px;background:#111936;border-bottom:1px solid #263151}}
+h1{{margin:0;font-size:22px}}main{{padding:24px;max-width:1500px;margin:auto}}.stats{{display:grid;grid-template-columns:repeat(4,minmax(160px,1fr));gap:12px;margin-bottom:18px}}
+.card{{background:#151d35;border:1px solid #29365b;border-radius:14px;padding:16px}}.card b{{display:block;font-size:24px;margin-top:7px;color:#7dd3fc}}
+.toolbar{{display:flex;gap:8px;align-items:center;margin:12px 0;flex-wrap:wrap}}input,button{{font-family:inherit}}input{{background:#0b1020;border:1px solid #34446d;color:#fff;border-radius:8px;padding:9px}}
+button{{border:0;border-radius:8px;padding:8px 10px;background:#2563eb;color:white;cursor:pointer}}button.danger{{background:#be123c}}
+table{{width:100%;border-collapse:collapse;background:#151d35;border-radius:12px;overflow:hidden}}th,td{{padding:11px;border-bottom:1px solid #263151;text-align:right}}th{{color:#a5b4fc;font-size:13px}}.muted{{color:#94a3b8}}
+.status{{padding:4px 8px;border-radius:999px;font-size:12px}}.active{{background:#14532d;color:#86efac}}.blocked{{background:#881337;color:#fecdd3}}.pending{{background:#713f12;color:#fde68a}}
+.actions{{display:flex;gap:5px;flex-wrap:wrap}}.empty{{text-align:center;color:#94a3b8}}@media(max-width:900px){{.stats{{grid-template-columns:repeat(2,1fr)}}table{{font-size:12px}}}}
+</style></head><body><header><h1>🎛 پنل مدیریت اکالا</h1></header><main>
+<section class="stats"><div class="card">کاربران فعال<b>{authorized_count}</b></div><div class="card">کاربران مسدود<b>{blocked_count}</b></div><div class="card">سازندگان لینک<b>{active_count}</b></div><div class="card">سقف سازنده<b>{max_creators if max_creators > 0 else "نامحدود"}</b></div></section>
+<section class="card"><div class="toolbar"><strong>تنظیمات:</strong><label>سهمیه پیش‌فرض</label><input id="defaultQuota" type="number" value="{default_quota}"><button onclick="setDefaultQuota()">ذخیره</button><label>سقف کل سازندگان</label><input id="maxCreators" type="number" value="{max_creators}"><button onclick="setMaxCreators()">ذخیره</button><input id="search" placeholder="جستجوی نام، آیدی یا یوزرنیم" oninput="filterUsers()"></div></section>
+<div style="overflow:auto;margin-top:14px"><table id="users"><thead><tr><th>کاربر</th><th>آیدی</th><th>وضعیت</th><th>مصرف/سهمیه</th><th>لینک‌ها</th><th>آخرین فعالیت</th><th>عملیات</th></tr></thead><tbody>{table_rows}</tbody></table></div>
+<h2>📋 بررسی‌های تخفیف اخیر</h2><div style="overflow:auto"><table><thead><tr><th>زمان</th><th>منبع</th><th>کل اکانت</th><th>تخفیف‌دار</th><th>کدها</th><th>مدت</th></tr></thead><tbody>{log_rows}</tbody></table></div>
+</main><script>
+async function api(path,body={{}}){{const r=await fetch(path,{{method:"POST",headers:{{"Content-Type":"application/json"}},body:JSON.stringify(body)}});const d=await r.json();if(!r.ok)throw new Error(d.error||"خطا");return d}}
+async function setState(id,state){{try{{await api('/api/users/'+id+'/state',{{state}});location.reload()}}catch(e){{alert(e.message)}}}}
+async function setQuota(id,value){{if(value===null||value==='')return;try{{await api('/api/users/'+id+'/quota',{{limit:Number(value)}});location.reload()}}catch(e){{alert(e.message)}}}}
+async function setDefaultQuota(){{try{{await api('/api/settings/default-quota',{{limit:Number(document.getElementById('defaultQuota').value)}});location.reload()}}catch(e){{alert(e.message)}}}}
+async function setMaxCreators(){{try{{await api('/api/settings/max-creators',{{limit:Number(document.getElementById('maxCreators').value)}});location.reload()}}catch(e){{alert(e.message)}}}}
+async function runDiscount(id){{try{{await api('/api/discount/run',{{user_id:id}});alert('بررسی تخفیف برای کاربر شروع شد')}}catch(e){{alert(e.message)}}}}
+function filterUsers(){{const q=document.getElementById('search').value.toLowerCase();document.querySelectorAll('#users tbody tr').forEach(tr=>tr.style.display=tr.textContent.toLowerCase().includes(q)?'':'none')}}
+</script></body></html>"""
+    return web.Response(text=html_text, content_type="text/html")
+
+
+async def web_user_state_handler(request):
+    uid = int(request.match_info["user_id"])
+    body = await request.json()
+    state = str(body.get("state", "")).strip()
+    if state == "block":
+        await set_user_blocked(uid, True)
+    elif state == "unblock":
+        await set_user_blocked(uid, False)
+    elif state == "authorize":
+        await redis_client.sadd("authorized_users", str(uid))
+        await redis_client.srem("blocked_users", str(uid))
+    elif state == "revoke":
+        await redis_client.srem("authorized_users", str(uid))
+        await redis_client.sadd("blocked_users", str(uid))
+    else:
+        return web.json_response({"error": "وضعیت نامعتبر است."}, status=400)
+    return web.json_response({"ok": True})
+
+
+async def web_user_quota_handler(request):
+    uid = int(request.match_info["user_id"])
+    body = await request.json()
+    try:
+        limit = int(body["limit"])
+    except Exception:
+        return web.json_response({"error": "سهمیه معتبر نیست."}, status=400)
+    await set_user_custom_quota(uid, limit)
+    return web.json_response({"ok": True, "limit": max(-1, limit)})
+
+
+async def web_default_quota_handler(request):
+    body = await request.json()
+    try:
+        limit = int(body["limit"])
+    except Exception:
+        return web.json_response({"error": "سهمیه معتبر نیست."}, status=400)
+    limit = await set_default_user_quota(limit)
+    return web.json_response({"ok": True, "limit": limit})
+
+
+async def web_max_creators_handler(request):
+    body = await request.json()
+    try:
+        limit = int(body["limit"])
+    except Exception:
+        return web.json_response({"error": "عدد معتبر نیست."}, status=400)
+    limit = await set_max_link_creators(limit)
+    return web.json_response({"ok": True, "limit": limit})
+
+
+async def web_discount_run_handler(request):
+    bot = request.app["telegram_bot"]
+    body = await request.json() if request.can_read_body else {}
+    uid = body.get("user_id")
+    if uid:
+        try:
+            uid = int(uid)
+        except Exception:
+            return web.json_response({"error": "آیدی کاربر معتبر نیست."}, status=400)
+        links = await get_user_isolated_links(uid)
+        acc_keys = []
+        seen = set()
+        for record in links:
+            phone = clean_digits(str(record.get("phone", "")))
+            key = f"account:{phone}"
+            if phone and key not in seen and await redis_client.exists(key):
+                seen.add(key)
+                acc_keys.append(key)
+        if not acc_keys:
+            return web.json_response({"error": "برای این کاربر حسابی در دیتابیس یافت نشد."}, status=404)
+        chat_id = uid
+    else:
+        acc_keys = await redis_client.keys("account:*")
+        if not ADMIN_IDS or ADMIN_IDS[0] == 0:
+            return web.json_response({"error": "ADMIN_ID برای ارسال گزارش تنظیم نشده است."}, status=409)
+        chat_id = ADMIN_IDS[0]
+    if not acc_keys:
+        return web.json_response({"error": "دیتابیس حساب خالی است."}, status=404)
+    proxies = await get_all_proxies_from_db()
+    if not proxies:
+        return web.json_response({"error": "پراکسی فعال تنظیم نشده است."}, status=409)
+    asyncio.create_task(process_discounts_and_send_report(bot, chat_id, acc_keys))
+    return web.json_response({"ok": True, "accounts": len(acc_keys)})
+
+
+async def start_web_server(bot):
     app = web.Application()
+    app["telegram_bot"] = bot
+    app.middlewares.append(web_admin_middleware)
     app.router.add_get('/acc/{link_id}', web_handler_get_account)
+    app.router.add_get('/', web_panel_handler)
+    app.router.add_get('/panel', web_panel_handler)
+    app.router.add_post('/api/users/{user_id}/state', web_user_state_handler)
+    app.router.add_post('/api/users/{user_id}/quota', web_user_quota_handler)
+    app.router.add_post('/api/settings/default-quota', web_default_quota_handler)
+    app.router.add_post('/api/settings/max-creators', web_max_creators_handler)
+    app.router.add_post('/api/discount/run', web_discount_run_handler)
     runner = web.AppRunner(app)
     await runner.setup()
     port = int(os.environ.get("PORT", 8080))
@@ -6959,6 +7186,7 @@ def get_main_keyboard(is_admin_user, active_tag_name=None):
     keyboard = [
         [InlineKeyboardButton("🔐 ورود به حساب کاربری و ساخت لینک", callback_data="user_login")],
         [InlineKeyboardButton("📂 لینک‌های اختصاصی من", callback_data="my_isolated_links")],
+        [InlineKeyboardButton("🎁 بررسی تخفیف‌های حساب‌های من", callback_data="my_discounts")],
     ]
     if is_admin_user:
         keyboard.append([InlineKeyboardButton("🎛 داشبورد مدیریت و اتوماسیون", callback_data="admin_panel")])
@@ -7529,6 +7757,35 @@ async def core_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data['admin_state'] = None
         context.user_data['batch_collect_mode'] = None
         await show_main_menu(update, context)
+        return
+
+    if data == "my_discounts":
+        await query.answer()
+        user_links = await get_user_isolated_links(user_id)
+        acc_keys = []
+        seen_phones = set()
+        for record in user_links:
+            phone = clean_digits(str(record.get("phone", "")))
+            key = f"account:{phone}"
+            if phone and phone not in seen_phones and await redis_client.exists(key):
+                seen_phones.add(phone)
+                acc_keys.append(key)
+        if not acc_keys:
+            await query.edit_message_text(
+                "🎁 <b>بررسی تخفیف</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+                "برای حساب‌های اختصاصی شما اکانتی در دیتابیس یافت نشد.",
+                reply_markup=get_main_keyboard(is_admin(user_id), context.user_data.get('active_tag_name')),
+                parse_mode='HTML',
+            )
+            return
+        if not await ensure_proxies_available(context.bot, user_id, query):
+            return
+        await query.edit_message_text(
+            f"⚡ بررسی تخفیف‌های <b>{len(acc_keys)}</b> حساب اختصاصی شما شروع شد.",
+            reply_markup=get_main_keyboard(is_admin(user_id), context.user_data.get('active_tag_name')),
+            parse_mode='HTML',
+        )
+        asyncio.create_task(process_discounts_and_send_report(context.bot, user_id, acc_keys))
         return
 
     if data == "my_isolated_links":
@@ -9489,7 +9746,7 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 # ==========================================
 CALLBACK_PATTERN = (
     r"^(admin_|auth_|quota_|batch_|addr_preset_|token_exp_|exp_|post_order_|request_bot_access$|main_menu$|"
-    r"admin_panel$|finish_link_creation$|my_isolated_links$|my_tags$|show_tag_)"
+    r"admin_panel$|finish_link_creation$|my_isolated_links$|my_discounts$|my_tags$|show_tag_)"
 )
 
 
@@ -9499,12 +9756,11 @@ async def main():
         logging.error("BOT_TOKEN environment variable is missing.")
         return
 
-    await start_web_server()
+    application = Application.builder().token(BOT_TOKEN).build()
+    await start_web_server(application.bot)
 
     # انتقال خودکار و یک‌باره لینک‌های قبلی کاربران به دیتابیس مجزای هر کاربر و اعمال در سهمیه
     await migrate_legacy_links_to_user_dbs(force=False)
-
-    application = Application.builder().token(BOT_TOKEN).build()
 
     conv_handler = ConversationHandler(
         entry_points=[
